@@ -1,0 +1,142 @@
+{
+  "now": "2026-12-01T23:46:38+09:00",
+  "daily_hours": 4.0,
+  "steps": {
+    "collect": {
+      "mode": "gog",
+      "counts": {
+        "mail": 0,
+        "calendar": 1,
+        "web": 0
+      },
+      "failures": [],
+      "windows": {
+        "mail_days": 14,
+        "calendar_days": 30
+      },
+      "calendar_items": 1,
+      "argv": [
+        "gog --readonly gmail messages search newer_than:14d --max 20 --include-body",
+        "gog --readonly calendar events primary --from 2026-11-30 --to 2026-12-31 --all-pages"
+      ],
+      "item_shapes": [
+        {
+          "source_id_prefix": "cal",
+          "received_at": "2026-12-01T14:00:00+09:00",
+          "subject": "영…(len=7)",
+          "body_has_time": true,
+          "body_len": 19,
+          "has_url": true,
+          "trust_level": "verified",
+          "keys": [
+            "body",
+            "from_label",
+            "kind",
+            "received_at",
+            "source_id",
+            "subject",
+            "trust_level",
+            "url"
+          ]
+        }
+      ]
+    },
+    "field_contract": {
+      "keeps": [
+        "source_id",
+        "kind",
+        "received_at",
+        "from_label",
+        "subject",
+        "body",
+        "url",
+        "trust_level"
+      ],
+      "drops_event_fields": [
+        "end",
+        "location",
+        "attendees",
+        "status",
+        "organizer"
+      ],
+      "end_time_via": "busy_intervals() — start/end를 epoch ms 구간으로 따로 돌려준다"
+    },
+    "upsert": {
+      "created": [
+        {
+          "action": "created",
+          "due_mode": null,
+          "name": "영…(len=7)",
+          "deadline_id": "DL-386c479475"
+        }
+      ],
+      "doc_deadlines": 1
+    },
+    "compute": {
+      "items": [],
+      "cumulative_worst": null,
+      "now": "2026-12-01T23:46:38+09:00"
+    },
+    "before_due": {
+      "assumed_now": "2026-12-01T09:00:00+09:00",
+      "deadline_due": "2026-12-01T14:00:00+09:00",
+      "items": [
+        {
+          "name": "영…(len=7)",
+          "due": "2026-12-01T14:00:00+09:00",
+          "status": "DISCOVERED",
+          "score": 63,
+          "need_hours": 2.0,
+          "workable": 4.0,
+          "recommended_start": "2026-11-30T14:00:00+09:00",
+          "deficit": 0.5,
+          "needs_user": true
+        }
+      ],
+      "cumulative_worst": {
+        "due": 1796101200000,
+        "due_iso": "2026-12-01T14:00:00+09:00",
+        "due_label": "12/01 14:00",
+        "day": "2026-12-01",
+        "count": 1,
+        "deadline_ids": [
+          "DL-386c479475"
+        ],
+        "names": [
+          "영…(len=7)"
+        ],
+        "need": 2.0,
+        "avail": 1.5,
+        "pending": 0.0,
+        "after": 2.0,
+        "deficit": 0.5,
+        "deficit_after": 0.5
+      }
+    },
+    "time_model": {
+      "horizon": "2026-12-04T18:00:00+09:00",
+      "capacity_hours_plain": 10.8,
+      "capacity_hours_with_busy_holidays": 10.8,
+      "capacity_formula": "daily_hours × (평일·비공휴일 작업창 09:00–22:00 중 일정 점유를 뺀 비율)",
+      "holidays": {
+        "ok": true,
+        "count": 6,
+        "filtered_anniversaries": 2
+      },
+      "busy": {
+        "ok": true,
+        "intervals": 1,
+        "skipped_all_day": 0,
+        "skipped_free": 0
+      },
+      "breakdown": {
+        "hours": 10.8,
+        "workdays": 3,
+        "holidays_skipped": 0,
+        "busy_hours": 0.0
+      },
+      "subtracts_calendar_busy": true,
+      "note": "busy_intervals·holidays를 주면 작업창 안 점유 시간과 공휴일을 반영한다. 주지 않으면 예전과 같이 now·daily_hours·작업창만 쓴다(하위 호환)."
+    }
+  }
+}

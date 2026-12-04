@@ -1,0 +1,136 @@
+{
+  "generated_at": "2026-12-02T14:54:54+09:00",
+  "timezone": "Asia/Seoul",
+  "mode": {
+    "source": "gog",
+    "readonly": true,
+    "store": "temp(json)",
+    "download_dir": "downloads/magam_live",
+    "llm": "deterministic:rules-v1"
+  },
+  "now": "2026-12-02T14:54:54+09:00",
+  "daily_hours": 4.0,
+  "steps": {
+    "collect": {
+      "counts": {
+        "mail": 0,
+        "calendar": 0,
+        "web": 0,
+        "failed": 0,
+        "skipped_duplicate": 0,
+        "skipped_no_quote": 6,
+        "skipped_limit": 0
+      },
+      "failures": [],
+      "analyzed_now": 0,
+      "retried_pending": 0,
+      "gog_calls": 4,
+      "all_readonly": true
+    },
+    "time_inputs": {
+      "holidays": {
+        "ok": true,
+        "count": 11,
+        "filtered": 5
+      },
+      "busy": {
+        "ok": true,
+        "count": 0,
+        "skipped_all_day": 0,
+        "skipped_free": 0
+      },
+      "snapshot": {}
+    },
+    "extract_plan": {
+      "upserted": 0,
+      "conflicts": 0,
+      "errors": [],
+      "llm_calls": 0,
+      "llm_fallbacks": 0,
+      "items": []
+    },
+    "drive_search": {
+      "calls": 0,
+      "argv_readonly": true,
+      "fallback_search": true,
+      "ok": true,
+      "count": 3
+    },
+    "evidence": {
+      "materials": 0,
+      "kinds": {
+        "drive": 0,
+        "attachment": 0
+      },
+      "extractors": [],
+      "chars_total": 0,
+      "failures": []
+    },
+    "drafts": [],
+    "approvals_pending": 0,
+    "draft_errors": [],
+    "briefing": {
+      "dry_run": true,
+      "sent": false,
+      "urgent": 0,
+      "general": 0,
+      "review": 0,
+      "preview_chars": 149
+    },
+    "schedule": {
+      "count": 0,
+      "totals": {
+        "need_hours": 0.0,
+        "overdue_count": 0,
+        "needs_confirm_count": 0
+      },
+      "time_model": {
+        "holiday_count": 11,
+        "busy_intervals": 0,
+        "busy_rejected": 0,
+        "busy_hours_total": 0.0
+      },
+      "items": []
+    },
+    "llm": {
+      "calls": 0,
+      "fallbacks": 0,
+      "errors": [],
+      "provider": "deterministic"
+    },
+    "gates": {
+      "send_adapter_connected": false,
+      "candidates_from_real_data": 0,
+      "send_without_adapter": "E_NOT_CONNECTED",
+      "gate_probe": "synthetic_today_deadline(memory_only)",
+      "notify_after": {
+        "generalSent": 0,
+        "urgentSent": 0,
+        "sentSigs": 0
+      },
+      "source_trust": {},
+      "analysis": {},
+      "approval_secret_set": false
+    }
+  },
+  "guards": {
+    "sent": 0,
+    "submitted": 0,
+    "external_actions": 0,
+    "readonly": true,
+    "dry_run": true,
+    "all_gog_readonly": true,
+    "argv_count": 5,
+    "no_external_send": true,
+    "false_send_blocked": true,
+    "masking_selfcheck": {
+      "email_like_found": false
+    }
+  },
+  "cleanup": {
+    "downloads_removed": true,
+    "store_removed": true,
+    "download_dir": "downloads/magam_live"
+  },
+  "ok": true
+}
