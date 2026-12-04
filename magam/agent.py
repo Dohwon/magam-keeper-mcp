@@ -188,11 +188,12 @@ def material_builder(ctx: tools.ToolContext, doc: dict | None = None,
 class AgentRunner:
     def __init__(self, store, sources, llm=None, settings: dict | None = None, clock=None,
                  evidence_limit: int = 3, search_limit: int = 2, draft_limit: int = 2,
-                 max_attachment_downloads: int = 1):
+                 max_attachment_downloads: int = 1, tenant=None, generation: int | None = None):
         # 설정 딕셔너리는 **공유**한다 — 수집한 holidays/busy 스냅샷을 같은 서버의
         # 개별 compute 호출이 그대로 쓰기 위해서다(P1-1, 복사 금지).
         shared = settings if isinstance(settings, dict) else {}
-        self.ctx = tools.ToolContext(store, sources, clock=clock or T.now_ms, settings=shared)
+        self.ctx = tools.ToolContext(store, sources, clock=clock or T.now_ms, settings=shared,
+                                     tenant=tenant, generation=generation)
         self.llm = llm if llm is not None else llm_mod.from_env()
         self.fallback = llm_mod.DeterministicFallbackLLM(reason="Agent 내부 폴백")
         self.evidence_limit = int(evidence_limit)

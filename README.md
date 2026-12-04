@@ -1,4 +1,4 @@
-# 마감지킴이 — 핵심 로직 · MCP 서버 · LLM 자율 루프 (12/4 빌더 오픈 사전 구현, v0.4.2 사전 개발 종료판)
+# 마감지킴이 — 핵심 로직 · MCP 서버 · LLM 자율 루프 · 데모 승인 웹페이지 (v0.5 데모·승인 구현판)
 
 청사진 `magam_v2/빌더_오픈_즉시구현_청사진_MVP_Freeze.md`의 MVP Freeze를 **플랫폼 비종속**으로 먼저 만들어 둔 것이다.
 12/4 카카오 '비 마이 에이전트' 빌더가 열리면 이 서버를 MCP로 연결하거나, `core.py`를 그대로 이식한다.
@@ -7,7 +7,54 @@
 - 모델은 문장에서 근거(Step 1 사실)와 계획(Step 2)만 뽑는다. 키가 없으면 규칙 폴백이 같은 계약으로 대신한다.
 - 외부 발송·실제 제출·결제는 승인 없이 절대 일어나지 않는다. **발송 어댑터가 없으면 "보냈다"고 말하지 않는다.**
 
-이번 판(**v0.4.2, 사전 개발 종료판**)은 ChatGPT 4차 검증이 요청한 **최종 4가지 수정**을 반영했다.
+## v0.5 — 데모 테넌트 · 시작 페이지 승인함 · 승인 페이지 (기획안 v5 12/5~7 구현)
+
+기획안 `magam_v2/마감지킴이_최종기획안_v5.md`의 "12/5~7 구현할 것"과 12/9 통과 기준(진행 조건 ①②)을 옮겼다.
+**승인은 LLM 바깥의 웹페이지에서만** 이뤄지고, 도구 10개 중 승인 상태를 만드는 도구는 없다.
+
+- **데모 테넌트** — `GET /demo`(=`/start`)가 로그인 없이 새 테넌트를 만들고,
+  `HttpOnly; Secure; SameSite=Lax` 세션 쿠키를 발급하며 화면에 **6자 연결 코드**(0·O·1·l·I 제외)를 보여 준다.
+  같은 탭을 새로 고치면 같은 테넌트(같은 코드)를 다시 보여 주고, `?new=1`로 새 데모를 만들 수 있다.
+  테넌트마다 저장소·세대·승인 요청이 완전히 분리된다(심사위원 세션 2개 동시 진행).
+- **연결 코드** — 모든 도구가 `link_code`를 받는다(또는 `run_agent_cycle.demo={action:"link"}`).
+  MCP `Mcp-Session-Id`가 있으면 한 번 묶인 대화는 코드 없이 이어진다. 코드가 없거나 틀리면
+  **상태를 바꾸지 않고** `"연결 코드를 다시 붙여 넣어 주세요"`(E_LINK_CODE)만 돌려준다.
+  연결 코드는 테넌트를 이어 주기만 하므로 모델 문맥에 있어도 된다.
+- **승인 경로 2가지**
+  1. 기본 — 데모 시작 페이지의 **승인함**: 쿠키를 발급한 그 탭에서 대기 목록(15초 자동 갱신 + 새로고침 버튼),
+     초안 전문·대상 건·행위·내용 해시를 확인하고 POST로 승인. `[데모 초기화]` 버튼도 이 페이지에 있다.
+  2. 보조 — `GET /approve/<request_id>`: 쿠키가 있으면 같은 화면에서 승인(POST + CSRF).
+     쿠키가 없으면 행위·대상·내용 해시 요약과 `"데모 시작 페이지에서 승인하세요"`만 보여 주고
+     **승인 버튼·초안 본문·CSRF 토큰은 보내지 않는다**.
+- **승인 POST 검증** — ① 세션 쿠키=테넌트(+브라우저 세션) ② CSRF 토큰 ③ 요청 유효성(만료·1회 사용·세대·초안 내용 버전·행위 종류).
+  GET/조회만으로는 상태가 바뀌지 않는다.
+- **세대(generation)** — `reset`마다 1 오른다. 이전 세대의 승인 요청은 거부되고,
+  초기화 전에 시작해 늦게 끝난 초안 생성은 저장 단계에서 `E_STALE_GENERATION`으로 막혀 새 상태를 바꾸지 못한다.
+- **버전 분리** — `plan_version`(작업시간·마감 시각 수정)과 `draft_version`(초안 내용·대상 변경)을 나눈다.
+  계획만 고치면 승인된 초안은 유지되고, 초안 내용이 바뀌면 그때만 승인이 무효가 된다.
+- **접수 판정** — 근거가 **어긋나면**(다른 공고ID·회차) `E_CONFLICT`로 완료 처리 불가.
+  근거가 **없으면**(영수증에 공고ID·회차 없음) 승인함에서 `"사용자 확인 완료(근거 없음)"`(USER_CONFIRMED)로 처리할 수 있고,
+  병목·브리핑에서 빠지며 `"증거 기반 접수 N건 / 사용자 확인 M건"`으로 나눠 집계한다.
+- **추가 계약 테스트 52개**(`tests/test_v05_demo_approval.py`) — 합계 **341 tests OK**.
+  거절 7종(승인 없는 호출·다른 세션·내용 변경·만료·재사용·다른 행위 종류 재사용·같은 URL 다른 브라우저·MCP 자격 증명만),
+  정상 경로(시작 페이지 승인함·승인 페이지 POST, GET 불변, 쿠키 없는 화면에 버튼/본문/토큰 없음),
+  연결 코드 오류 문구, 도구 응답에 승인 토큰·세션 쿠키·CSRF 없음, 세대·격리·버전 분리를 고정했다.
+
+### 데모 서버 실행
+
+```bash
+MAGAM_DEMO_TENANTS=1 MAGAM_PUBLIC_BASE_URL=https://magam.example.com \
+MAGAM_DEMO_COOKIE_SECURE=0 \
+  python3 -m magam.server --host 127.0.0.1 --port 8787
+# 브라우저: http://127.0.0.1:8787/demo   (연결 코드 + 승인함)
+```
+
+- `MAGAM_DEMO_COOKIE_SECURE=0`은 **로컬 HTTP 테스트 전용**이다. HTTPS 프록시 뒤에서는 지우면
+  `X-Forwarded-Proto: https` 또는 기본값으로 `Secure` 쿠키가 붙는다.
+- `MAGAM_PUBLIC_BASE_URL`을 주면 채팅에 돌려주는 승인 링크가 절대 주소가 된다(없으면 요청 Host로 만든다).
+- 데모 기준 시각은 기본 2026-12-09 09:00 KST(합성 데이터). `MAGAM_DEMO_BASE_NOW`로 바꿀 수 있다.
+
+이전 판(**v0.4.2, 사전 개발 종료판**)은 ChatGPT 4차 검증이 요청한 **최종 4가지 수정**을 반영했다.
 - **A. 테스트 환경 독립성** — 실계정·실저장 모드의 필수 보안 설정(`MAGAM_MCP_TOKEN`·`MAGAM_APPROVAL_SECRET`)을
   Google/Notion 어댑터 초기화 **전에** 검사한다. `gog` 설치 여부와 무관하게 같은 설정 오류가 같은 코드로 나온다.
 - **B. 단일 시간 모델** — 우선순위 점수의 `workable`을 `capacity_until`로 통합했다. 공휴일·일정 점유가
@@ -49,8 +96,11 @@ magam_mcp/
 │   ├── fixtures.py        §10.1 원문 7통 + Step1/Step2 정답 + §5.4 데모 시드 재현
 │   ├── senders.py         발송 어댑터 계약 + NullSender(기본: 연결 없음 → 발송 성공 금지)
 │   ├── tools.py           MCP 도구 10개 정의 + dispatch + 서버 측 사전 강제(precheck) + 트랜잭션 잠금
+│   │                      (v0.5: 테넌트 라우팅·link_code·user_edit·demo 세션 연산·approval_requests)
+│   ├── demo.py            데모 테넌트·세션 쿠키·연결 코드·세대·웹 승인 요청·시작/승인 페이지 HTML
+│   │                      (승인 권한은 세션 쿠키+CSRF에만 — 승인 요청은 서버 메모리에만 둔다)
 │   ├── server.py          표준 라이브러리 HTTP + MCP Streamable HTTP + POST /agent/run
-│   │                      (앱 단위 트랜잭션 잠금, security_now 노출, 저장소 capabilities)
+│   │                      (GET /demo · /approve/<id> · POST /demo/approve·/demo/reset, 앱 단위 잠금)
 │   └── adapters/
 │       ├── base.py        Store 계약 · 문서 검증(구버전 저장소 호환) · transaction() · env 읽기
 │       ├── store_json.py  로컬 JSON(원자 저장·트랜잭션 잠금·발송 저널) — 기본 백엔드
@@ -64,6 +114,7 @@ magam_mcp/
 ├── tests/test_p0_p1_residual.py  v0.4.0 잔여 결함 재현·차단 회귀 (33)
 ├── tests/test_v041_contracts.py  v0.4.1 실계정 공개 전 계약 회귀 (20)
 ├── tests/test_v042_contracts.py  v0.4.2 최종 4대 수정 회귀 — 환경 독립성·단일 시간 모델·순절감·접수 동일 건 (19)
+├── tests/test_v05_demo_approval.py v0.5 데모 테넌트·연결 코드·웹 승인·세대·버전 분리·접수 판정 계약 (52)
 ├── scripts/smoke_http.sh        서버 기동 → /health·/mcp·도구 응답 확인
 ├── scripts/smoke_e2e_http.py    HTTP 경유 P0 루프 1바퀴(수집→저장→판단→초안→승인→접수확인)
 ├── scripts/user_approval.py     사용자 승인 UI용 토큰 발급(로컬 전용, MCP 도구 아님)
@@ -78,7 +129,7 @@ magam_mcp/
 
 ```bash
 cd work/monetize/contests/magam_mcp
-python3 -m unittest discover -s tests      # 289 tests OK
+python3 -m unittest discover -s tests      # 341 tests OK
 bash scripts/smoke_http.sh                 # 마지막 줄 SMOKE OK
 python3 scripts/smoke_e2e_http.py          # 마지막 줄 E2E OK (HTTP 경유 P0 루프 1바퀴)
 python3 scripts/live_calendar_probe.py     # 마지막 줄 LIVE CALENDAR PROBE OK(실계정, --readonly)
@@ -87,6 +138,10 @@ python3 scripts/live_e2e_dryrun.py         # 마지막 줄 LIVE E2E DRYRUN OK(�
 # 서버 (기본: JSON 저장 + 픽스처 소스 = 로컬 테스트 모드)
 python3 -m magam.server --host 127.0.0.1 --port 8787
 curl -s localhost:8787/health
+
+# 데모 테넌트 + 웹 승인을 켜고 실행 (v0.5)
+MAGAM_DEMO_TENANTS=1 MAGAM_DEMO_COOKIE_SECURE=0 python3 -m magam.server --host 127.0.0.1 --port 8787
+#  → 브라우저에서 http://127.0.0.1:8787/demo 열기
 ```
 
 의존성 없음(표준 라이브러리만). PDF·DOCX 본문 추출은 있는 경우에만 `pypdf`/`pymupdf`/`python-docx`를 쓰고,
@@ -227,12 +282,12 @@ approval = core.issue_confirm_approval(doc, deadline_id, submitted_at, evidence,
 | 2 | `fetch_mail_attachment` | 읽기 | 첨부 목록/내려받기. txt·pdf·docx는 발췌(≤4,000자·마스킹)까지 |
 | 3 | `search_drive_files` | 읽기 | Drive 검색(메타데이터) |
 | 4 | `read_drive_file` | 읽기 | Drive 본문 txt/md/csv/**pdf/docx** 추출 + 발췌·마스킹 |
-| 5 | `upsert_deadline` | 저장 | **extraction(사실) + plan(계획) + change(연장·단축)** 병합·갱신. CONFIRMED 전환 금지 |
-| 6 | `compute_risk_and_schedule` | 읽기 | 점수·누적·구간 부족·위임 선택·브리핑 계획 (단일 시간 모델) |
-| 7 | `execute_delegated_task` | 실행 | run(초안)/approve(1회용 승인 토큰)/reject. run의 `evidence=true`면 Drive·첨부 발췌까지 |
+| 5 | `upsert_deadline` | 저장 | **extraction(사실) + plan(계획) + change(연장·단축)** 병합·갱신. CONFIRMED 전환 금지. v0.5 `user_edit`(작업시간·마감 수정) |
+| 6 | `compute_risk_and_schedule` | 읽기 | 점수·누적·구간 부족·위임 선택·브리핑 계획 (단일 시간 모델). v0.5 `approvals`(승인 상태 조회만) |
+| 7 | `execute_delegated_task` | 실행 | run(초안)/approve/reject. **데모 테넌트에서 approve는 거부**되고 웹 승인함으로 안내된다 |
 | 8 | `send_briefing` | 발송 | 기본 dry_run. 사전 동의 채널 + **실제 발송 어댑터**가 있어야만 `sent:true` |
-| 9 | `confirm_submission` | 검증 | 서버가 **저장 원문**으로 재검증 후 CONFIRMED. `completed_task_ids`·`approval` |
-| 10 | `run_agent_cycle` | 실행 | Agent 한 바퀴(수집→…→승인 대기). 발송·제출 없음(`guards.sent=0`) |
+| 9 | `confirm_submission` | 검증 | 서버가 **저장 원문**으로 재검증. 데모 테넌트에서는 검증 후 `approval_request`/`user_confirm`을 돌려주고 완료는 웹 승인 뒤에만 |
+| 10 | `run_agent_cycle` | 실행 | Agent 한 바퀴(수집→…→승인 대기). v0.5 `demo{action:link·status·reset}` 세션 연산 |
 
 청사진 §4의 6개 이름·스키마는 그대로 유지했다. 12/1 합의로 읽기 도구 3개를 더했고(7·8·9번 자리 이동),
 v0.3.0에서 Agent 루프를 **10번째 도구로 등록**했다(기존 9개 하위 호환 — 이름·스키마 변경 없음).
@@ -245,6 +300,17 @@ v0.3.0에서 Agent 루프를 **10번째 도구로 등록**했다(기존 9개 하
 | `confirm_submission` | `approval{token}` | 승인 비밀키가 설정된 실운영에서 필수인 사용자 승인 토큰 |
 | `execute_delegated_task` | `evidence`(기본 false) | run 시 Drive·첨부 발췌까지 자료로 쓸지(읽기 전용, 외부 호출 발생) |
 | `execute_delegated_task` | `include_attachments`(기본 true) | `evidence=true`일 때 메일 첨부 1건도 발췌할지 |
+
+### 4-2. v0.5에서 추가된 입력·응답(도구 수 10개 유지)
+
+| 도구 | 입력/응답 | 의미 |
+|---|---|---|
+| 전 도구 | `link_code` | 6자 연결 코드. 데모 모드에서 이 대화를 테넌트에 이어 준다(승인 권한 없음) |
+| `run_agent_cycle` | `demo{action, link_code}` | `link`(연결)·`status`(테넌트·세대·대기 수)·`reset`(세대+1, 이전 승인 무효) |
+| `upsert_deadline` | `user_edit{deadline_id, due?, tasks?}` | 사용자 계획 수정 — `plan_version`만 오르고 승인된 초안은 유지 |
+| `execute_delegated_task`·`run_agent_cycle` | 응답 `approval_requests[]` | `{request_id, action, url, content_hash, draft_version, expires_at}` — **토큰·쿠키·CSRF 없음** |
+| `confirm_submission` | 응답 `approval_request` / `user_confirm` | 근거 일치 → 접수 확정 승인 요청, 근거 없음 → 사용자 확인 완료 승인 요청 |
+| `compute_risk_and_schedule` | 응답 `approvals[]`, `totals.receipt_summary` | 승인 상태(조회)와 "증거 기반 접수 N건 / 사용자 확인 M건" |
 
 ## 5. 이번 보완 내역
 

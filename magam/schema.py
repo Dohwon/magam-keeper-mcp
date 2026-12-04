@@ -24,12 +24,17 @@ STATUS = {
     "OVERDUE": "마감초과",
     "DROPPED": "포기",
     "CLOSED": "종료",
+    # v0.5 — 접수 근거가 없어 사용자가 '확인 완료(근거 없음)'으로 처리한 상태.
+    # 병목 계산·브리핑에서 빠지고, '접수 확정(CONFIRMED)'과 구분해 집계한다.
+    "USER_CONFIRMED": "사용자확인완료",
 }
 STATUS_KO = {v: k for k, v in STATUS.items()}
 
 MAIN_STATUS = ("DISCOVERED", "PLANNED", "IN_PROGRESS", "AWAITING_APPROVAL", "VERIFIED", "SUBMITTED", "CONFIRMED")
 ACTIONABLE = ("DISCOVERED", "PLANNED", "IN_PROGRESS", "AWAITING_APPROVAL", "VERIFIED")
 USER_ONLY_STATUS = ("HOLD", "DROPPED", "CLOSED")
+# 완료로 보는 상태 — 사용자 확인 완료(근거 없음)는 접수 확정과 따로 센다.
+DONE_STATUS = ("CONFIRMED", "USER_CONFIRMED")
 
 TASK_STATUS = ("todo", "running", "awaiting_review", "done")
 TASK_STATUS_KO = {"todo": "대기", "running": "실행중", "awaiting_review": "승인대기", "done": "완료"}
@@ -252,6 +257,12 @@ def make_deadline(deadline_id: str, key: str, name: str, due_ms: int | None, *,
         "tasks": tasks or [],
         "user_edited": False,
         "applied": {},
+        # v0.5 — 두 버전을 나눈다.
+        #   계획 버전: 작업시간·마감 시각을 고치면 오른다(기존 초안 승인은 유지).
+        #   초안 내용 버전: 초안 본문·대상 작업이 바뀌면 오른다(그때만 승인이 무효).
+        "plan_version": 0,
+        "draft_version": 0,
+        "draft_hash": "",
     }
 
 

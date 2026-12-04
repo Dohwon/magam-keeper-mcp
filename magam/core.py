@@ -190,7 +190,7 @@ def is_open(deadline: dict) -> bool:
 
 def is_overdue(deadline: dict, now: int) -> bool:
     st = deadline.get("status")
-    if st in ("CONFIRMED", "CLOSED", "DROPPED", "HOLD"):
+    if st in ("CONFIRMED", "USER_CONFIRMED", "CLOSED", "DROPPED", "HOLD"):
         return False
     if st == "OVERDUE":
         return True
@@ -1144,11 +1144,69 @@ def set_user_due(doc: dict, deadline_id: str, due, now: int) -> dict:
     deadline["user_edited"] = True
     deadline["conflict"] = []
     deadline["applied"]["user"] = due_ms
+    # v0.5 — 마감 시각 수정은 **계획 버전**만 올린다(초안 내용은 그대로라 승인이 유지된다).
+    if old != due_ms:
+        deadline["plan_version"] = int(deadline.get("plan_version") or 0) + 1
     doc["meta"]["merge"].setdefault(deadline_id, {})["user_edited"] = True
     schema.history_push(doc, deadline_id, now, "user_edited",
                         f"사용자 확인·수정: {T.fmt_datetime_ko(old)} → {T.fmt_datetime_ko(due_ms)}")
     _merge_meta_sync(doc, deadline)
-    return {"ok": True, "deadline": _deadline_summary(deadline)}
+    return {"ok": True, "deadline": _deadline_summary(deadline),
+            "plan_version": int(deadline.get("plan_version") or 0),
+            "draft_version": int(deadline.get("draft_version") or 0)},
+
+
+def set_user_plan(doc: dict, deadline_id: str, now: int, due=None,
+                   tasks: list[dict] | None = None) -> dict:
+    """사용자가 작업시간·마감 시각을 고쳐 재계산한다(v0.5).
+
+    **계획 버전만** 올린다. 초안 본문·대상 작업은 건드리지 않으므로 이미 승인된 초안의 검토 결과는
+    그대로 유지되고, 위험 수치만 바뀌는 것을 계산한다.
+    """
+    deadline = schema.find_deadline(doc, deadline_id)
+    if deadline is None:
+        raise MagamError(E_NOT_FOUND, f"마감을 찾을 수 없습니다: {deadline_id}")
+    changed: list[str] = []
+    if due is not None:
+        due_ms = T.parse_iso(due)
+        if due_ms is None:
+            raise MagamError(E_INPUT, f"마감 일시를 읽을 수 없습니다: {due!r}")
+        if deadline.get("due_ms") != due_ms:
+            deadline["due_ms"] = due_ms
+            deadline["needs_confirm"] = False
+            deadline["user_edited"] = True
+            deadline["conflict"] = []
+            deadline["applied"]["user"] = due_ms
+            doc["meta"]["merge"].setdefault(deadline_id, {})["user_edited"] = True
+            changed.append("due")
+            schema.history_push(doc, deadline_id, now, "user_edited",
+                                f"사용자 마감 수정 · 마감 {T.fmt_datetime_ko(due_ms)}로 재계산 요청")
+    for row in tasks or []:
+        if not isinstance(row, dict):
+            raise MagamError(E_INPUT, "tasks는 {task_id, hours} 객체 목록이어야 합니다.")
+        task = schema.find_task(deadline, str(row.get("task_id") or ""))
+        if task is None:
+            raise MagamError(E_NOT_FOUND, f"작업을 찾을 수 없습니다: {row.get('task_id')}")
+        hours = row.get("hours")
+        try:
+            hours = float(hours)
+        except (TypeError, ValueError):
+            raise MagamError(E_INPUT, f"작업 시간을 읽을 수 없습니다: {row.get('hours')!r}") from None
+        if not (0.0 < hours <= 8.0):
+            raise MagamError(E_INPUT, "작업 시간은 0보다 크고 8시간 이하이어야 합니다.")
+        if round(float(task.get("hours") or 0), 2) != round(hours, 2):
+            task["hours"] = round(hours, 2)
+            changed.append(f"hours:{task.get('task_id')}")
+            schema.history_push(doc, deadline_id, now, "user_edited",
+                                f"'{task.get('title')}' 작업시간을 {round(hours, 2)}h로 수정")
+    if changed:
+        deadline["plan_version"] = int(deadline.get("plan_version") or 0) + 1
+    _merge_meta_sync(doc, deadline)
+    return {"ok": True, "deadline_id": deadline_id, "changed": changed,
+            "plan_version": int(deadline.get("plan_version") or 0),
+            "draft_version": int(deadline.get("draft_version") or 0),
+            "draft_approval": "kept",
+            "deadline": _deadline_summary(deadline)}
 
 
 # =========================================================================== §3.5 상태 전이
@@ -1181,7 +1239,7 @@ def refresh_overdue(doc: dict, now: int) -> list[str]:
     changed = []
     for d in doc.get("deadlines", []):
         st, due = d.get("status"), d.get("due_ms")
-        if due is None or st in ("HOLD", "DROPPED", "CLOSED", "CONFIRMED", "SUBMITTED", "OVERDUE"):
+        if due is None or st in ("HOLD", "DROPPED", "CLOSED", "CONFIRMED", "USER_CONFIRMED", "SUBMITTED", "OVERDUE"):
             if st == "OVERDUE" and due is not None and due > now:
                 d["status"] = "IN_PROGRESS"
                 schema.history_push(doc, d["deadline_id"], now, "restored",
@@ -1737,8 +1795,13 @@ def issue_confirm_approval(doc: dict, deadline_id: str, submitted_at, evidence: 
 
 
 def is_live_mode(settings: dict | None) -> bool:
-    """실운영 모드인지 — 실계정·실저장, 데모 모드 해제, 승인 비밀키 설정 중 하나라도 해당."""
+    """실운영 모드인지 — 실계정·실저장, 데모 모드 해제, 승인 비밀키 설정 중 하나라도 해당.
+
+    v0.5 — 합성 데이터 데모 테넌트(settings["demo_tenant"])는 승인 비밀키가 있어도 실운영이 아니다.
+    """
     if isinstance(settings, dict):
+        if settings.get("demo_tenant"):
+            return False
         if settings.get("real_mode") is True:
             return True
         if settings.get("demo_mode") is False:
@@ -1876,17 +1939,25 @@ def confirm_submission(doc: dict, deadline_id: str, submitted_at, evidence: dict
         raise MagamError(E_CONFLICT,
                          "접수 근거의 번호가 여러 개라 어느 건인지 확정할 수 없습니다.",
                          detail={"ambiguous": verdict["ambiguous"]})
+    # ---- '근거 없음(식별 정보 미기재)' 판정 — 사용자 확인 완료로 처리할 수 있는 경우(v0.5)
+    #   어긋난 근거(다른 공고ID·회차)는 사용자 확인으로도 완료할 수 없다. 부정·조건부 문구도 막는다.
+    user_confirmable = bool(
+        verdict["receipt_signal"] and verdict.get("quote_in_source")
+        and not verdict["hard_conflicts"] and not verdict.get("ambiguous")
+        and not verdict.get("receipt_negative") and not verdict.get("receipt_conditional"))
     if verdict.get("unverifiable"):
         raise MagamError(E_NO_EVIDENCE, verdict["unverifiable"][0],
                          detail={"unverifiable": verdict["unverifiable"],
                                  "quote_status": verdict.get("quote_status"),
-                                 "quote_matched_prefix": verdict.get("quote_matched_prefix")})
+                                 "quote_matched_prefix": verdict.get("quote_matched_prefix"),
+                                 "user_confirmable": user_confirmable})
     if verdict["matched_count"] < 2:
         raise MagamError(E_MATCH_FAILED,
                          f"접수 근거가 제출 건과 매칭되지 않습니다"
                          f"(서버 검증 {verdict['matched_count']}/{verdict['applicable']} 일치: "
                          f"{', '.join(verdict['matched']) or '없음'}).",
-                         detail={"checks": verdict["checks"]})
+                         detail={"checks": verdict["checks"],
+                                 "user_confirmable": user_confirmable})
 
     # ---- '단순 공고 안내'가 아닌 실제 접수/제출 확인 신호가 있어야 한다
     if record.get("content_hash") and record["content_hash"] in _deadline_source_hashes(doc, deadline):
@@ -1997,6 +2068,80 @@ def confirm_submission(doc: dict, deadline_id: str, submitted_at, evidence: dict
         "security_now": T.to_iso(sec),
         "history": doc["meta"]["history"].get(deadline_id, [])[-1:],
     }
+
+# =========================================================================== 사용자 확인 완료(근거 없음)
+def confirm_without_evidence(doc: dict, deadline_id: str, submitted_at, now: int,
+                             completed_task_ids=None, approval: dict | None = None,
+                             settings: dict | None = None, security_now: int | None = None,
+                             reason: str = "", source_id: str = "", quote: str = "",
+                             submitted_by: str = "user_web") -> dict:
+    """접수 근거가 없는 건을 사용자가 '확인 완료(근거 없음)'으로 처리한다(v0.5).
+
+    - 접수 확정(CONFIRMED)과 구분되는 상태(USER_CONFIRMED)로 기록한다.
+    - 병목 계산·브리핑에서는 빠지고, 완료 요약은 "증거 기반 접수 N건 / 사용자 확인 M건"으로 나눠 센다.
+    - 근거가 **어긋나는** 건은 여기로도 올 수 없다(호출자가 그 판정을 건너뛰면 완료를 만들지 않는다).
+    """
+    sec = int(security_now if security_now is not None else now)
+    deadline = schema.find_deadline(doc, deadline_id)
+    if deadline is None:
+        raise MagamError(E_NOT_FOUND, f"마감을 찾을 수 없습니다: {deadline_id}")
+    if deadline.get("status") in schema.DONE_STATUS:
+        raise MagamError(E_CONFLICT, "이미 완료 처리된 마감입니다.", deadline_id=deadline_id)
+    sub_ms = T.parse_iso(submitted_at)
+    if sub_ms is None:
+        raise MagamError(E_NO_SUBMIT_TIME, "실제 제출 일시(submitted_at)가 없습니다. 추정으로 채우지 않습니다.")
+    if now < sub_ms:
+        raise MagamError(E_INPUT, "판단 시각(now)이 제출 일시보다 빠릅니다. 시각을 확인해 주세요.")
+    run = _find_run(doc, deadline_id) or {}
+    if deadline.get("status") == "AWAITING_APPROVAL" or run.get("status") == "awaiting_review":
+        raise MagamError(E_STATE,
+                         "승인 대기 중인 결과물이 있어 완료로 건너뛸 수 없습니다. 먼저 승인 또는 반려해 주세요.")
+    completed_ids = normalize_completed_task_ids(completed_task_ids)
+    token_id = None
+    if confirm_approval_required(settings):
+        scope = confirm_scope(deadline_id, submitted_at, quote, source_id,
+                              completed_task_ids=completed_ids)
+        token_id = _require_approval(approval, scope, settings, now=sec, doc=doc)
+    due = deadline.get("due_ms")
+    on_time = bool(due is not None and sub_ms <= due)
+    note = (reason or "").strip()[:160]
+    evidence_saved = "사용자 확인 완료(근거 없음)" + (f" · 사유: {note}" if note else "")
+    done_tasks = []
+    for task in list(deadline.get("tasks", [])):
+        if task.get("status") in ("running", "awaiting_review"):
+            raise MagamError(E_STATE, f"'{task.get('title')}'는 아직 실행 중입니다.")
+        if task.get("status") == "done":
+            continue
+        task["status"] = "done"
+        task["done_at"] = now
+        task["evidence"] = "사용자 확인 완료(근거 없음) · " + T.fmt_datetime_ko(now)
+        done_tasks.append(task.get("task_id"))
+    prev_status = deadline.get("status")
+    deadline["status"] = "USER_CONFIRMED"
+    if not (deadline.get("submitted_at_ms") is not None):
+        deadline["submitted_at_ms"] = sub_ms
+    deadline["on_time"] = on_time
+    deadline["confirm_evidence"] = evidence_saved
+    deadline["needs_confirm"] = False
+    schema.history_push(doc, deadline_id, now, "user_confirmed",
+                        f"사용자 확인 완료(근거 없음) · 이전 상태 {schema.STATUS.get(prev_status)} · "
+                        f"병목·브리핑에서 제외")
+    _record_approval_use(doc, token_id)
+    audit(doc, "user_confirm_no_evidence", sec, deadline_id=deadline_id,
+          submitted_at=T.to_iso(sub_ms), approved=bool(token_id),
+          approved_by=submitted_by, reason=note)
+    return {
+        "ok": True, "deadline_id": deadline_id, "status": "USER_CONFIRMED",
+        "status_ko": schema.STATUS["USER_CONFIRMED"],
+        "on_time": on_time, "submitted_at": T.to_iso(sub_ms),
+        "completed_task_ids": done_tasks, "evidence_saved": evidence_saved,
+        "counted_as": "user_confirmed",
+        "message": ("근거 원문이 없어 '사용자 확인 완료(근거 없음)'으로 기록했습니다. "
+                     "접수 확정과 구분되며 병목·브리핑에서 제외됩니다."),
+        "security_now": T.to_iso(sec),
+        "history": doc["meta"]["history"].get(deadline_id, [])[-1:],
+    }
+
 
 # =========================================================================== §4.4 위임 실행
 def _find_run(doc: dict, deadline_id: str) -> dict | None:
@@ -2141,6 +2286,13 @@ def _run_tasks(doc: dict, deadline: dict, now: int, task_ids: list[str] | None,
         "status": "awaiting_review", "started_at": T.to_iso(now), "finished_at": T.to_iso(now),
         "recovered": False, "expected_hours": r1(sum(float(t["hours"]) for t in tasks)),
     }
+    # v0.5 — **초안 내용 버전**: 초안 본문이나 대상 작업이 바뀰 때만 오른다.
+    #   같은 내용을 다시 만들면 버전이 그대로라 이미 받은 승인이 유지된다.
+    draft_hash = artifact_digest({t["task_id"]: (t.get("artifact") or {}).get("body_markdown") or ""
+                                  for t in tasks})
+    if draft_hash != (deadline.get("draft_hash") or ""):
+        deadline["draft_hash"] = draft_hash
+        deadline["draft_version"] = int(deadline.get("draft_version") or 0) + 1
     deadline["status"] = "AWAITING_APPROVAL"
     schema.history_push(doc, did, now, "artifact",
                         f"결과물 {len(tasks)}건 생성 — 사용자 검토·승인 대기(발송·제출 안 함)")
@@ -2148,6 +2300,8 @@ def _run_tasks(doc: dict, deadline: dict, now: int, task_ids: list[str] | None,
     return {
         "ok": True, "run_id": run_id, "status": "awaiting_review",
         "deadline_id": did, "deadline_status": deadline["status"],
+        "plan_version": int(deadline.get("plan_version") or 0),
+        "draft_version": int(deadline.get("draft_version") or 0),
         "expected_hours": doc["meta"]["runs"][did]["expected_hours"],
         "review_hours": review_hours(deadline),
         "task_ids": [t["task_id"] for t in tasks],
@@ -2584,6 +2738,7 @@ def compose_briefing(doc: dict, plan: dict, now: int, mode: str = "demo",
 
     lines += [
         "",
+        f"※ 완료 요약 — {_receipt_summary(doc.get('deadlines', []))}.",
         f"※ 정상 진행 {len(plan['normal'])}건은 알리지 않았습니다. 오늘 일반 발송 "
         f"{plan['quota']['used']}/{GENERAL_MAX_PER_DAY}회 · 긴급 {plan['quota']['urgent_used']}회.",
         "※ 실제 발송 아님 — 문구 생성까지입니다." if mode == "demo" else "",
@@ -2747,6 +2902,13 @@ def _plan_summary(plan: dict) -> dict:
 
 
 # =========================================================================== §4.3 위험·일정
+def _receipt_summary(deadlines: list[dict]) -> str:
+    """완료 요약 — 증거 기반 접수와 사용자 확인을 섞지 않는다(v0.5)."""
+    receipt = len([d for d in deadlines if d.get("status") == "CONFIRMED"])
+    user = len([d for d in deadlines if d.get("status") == "USER_CONFIRMED"])
+    return f"증거 기반 접수 {receipt}건 / 사용자 확인 {user}건"
+
+
 def compute_risk_and_schedule(doc: dict, now: int, daily_hours: float | None = None,
                               scope: str = "open", deadline_ids: list[str] | None = None,
                               holidays=None, busy_intervals=None) -> dict:
@@ -2799,6 +2961,8 @@ def compute_risk_and_schedule(doc: dict, now: int, daily_hours: float | None = N
             "needs_confirm": bool(d.get("needs_confirm")),
             "conflict": len(d.get("conflict") or []),
             "questions": d.get("questions") or [],
+            "plan_version": int(d.get("plan_version") or 0),
+            "draft_version": int(d.get("draft_version") or 0),
             "scored": score["scored"],
         })
         if d.get("needs_confirm"):
@@ -2842,6 +3006,10 @@ def compute_risk_and_schedule(doc: dict, now: int, daily_hours: float | None = N
             "overdue_count": len(overdue),
             "needs_confirm_count": len([d for d in deadlines if d.get("needs_confirm")]),
             "confirmed_count": len([d for d in deadlines if d.get("status") == "CONFIRMED"]),
+            # v0.5 — "증거 기반 접수 N건 / 사용자 확인 M건"으로 나눠 센다.
+            "receipt_confirmed_count": len([d for d in deadlines if d.get("status") == "CONFIRMED"]),
+            "user_confirmed_count": len([d for d in deadlines if d.get("status") == "USER_CONFIRMED"]),
+            "receipt_summary": _receipt_summary(deadlines),
         },
         "recovered_runs": recovered,
         "warnings": warnings,
@@ -2863,7 +3031,7 @@ def kpi_summary(doc: dict) -> dict:
     confirmed = [d for d in deadlines if d.get("status") == "CONFIRMED"]
     on_time = [d for d in confirmed if d.get("on_time") is True]
     denominator = [d for d in deadlines
-                   if d.get("status") in ("CONFIRMED", "OVERDUE", "CLOSED", "DROPPED")]
+                   if d.get("status") in ("CONFIRMED", "USER_CONFIRMED", "OVERDUE", "CLOSED", "DROPPED")]
     generated = approved = 0
     for d in deadlines:
         for t in d.get("tasks", []):

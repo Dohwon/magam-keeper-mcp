@@ -24,8 +24,11 @@ from . import collect as collect_mod
 from . import core, schema
 from . import timeutil as T
 from .adapters.base import transaction
-from .errors import (E_APPROVAL_REQUIRED, E_INPUT, E_NOT_CONNECTED, E_STORE, MagamError,
-                     as_error)
+from .errors import (E_APPROVAL_REQUIRED, E_INPUT, E_LINK_CODE, E_NOT_CONNECTED, E_STALE_GENERATION,
+                     E_STORE, MagamError, as_error)
+
+# 연결 코드가 없거나 틀릴 때 돌려주는 **고정** 문구 — 상태를 바꾸지 않는다(v0.5).
+LINK_CODE_ERROR = "연결 코드를 다시 붙여 넣어 주세요"
 
 TOOL_SPECS = [
     {
@@ -117,8 +120,25 @@ TOOL_SPECS = [
         "inputSchema": {
             "type": "object",
             "required": ["extraction", "source"],
+            "anyOf": [{"required": ["extraction", "source"]}, {"required": ["user_edit"]}],
             "properties": {
                 "now": {"type": "string"},
+                "user_edit": {
+                    "type": "object",
+                    "description": (
+                        "v0.5 사용자 계획 수정 — 작업시간·마감 시각을 고쳐 재계산한다. "
+                        "계획 버전만 오르고 이미 승인된 초안은 유지된다. "
+                        "이 객체를 보내면 extraction/source는 필요 없다."),
+                    "required": ["deadline_id"],
+                    "properties": {
+                        "deadline_id": {"type": "string"},
+                        "due": {"type": "string", "description": "새 마감 일시(ISO 8601 +09:00)"},
+                        "tasks": {"type": "array", "maxItems": 20, "items": {
+                            "type": "object", "required": ["task_id", "hours"],
+                            "properties": {"task_id": {"type": "string"},
+                                           "hours": {"type": "number", "minimum": 0.1, "maximum": 8}}}},
+                    },
+                },
                 "extraction": {
                     "type": "object",
                     "description": "Step 1 사실 JSON(원문에 없는 값은 null/unknown)",
@@ -333,11 +353,23 @@ TOOL_SPECS = [
             "Agent 한 바퀴를 돈다 — 수집 → 사실 추출·계획 → 저장 → 위험/일정 → 근거 자료 → 동적 초안 → **승인 대기**까지. "
             "발송·제출·결제·일정 쓰기는 어느 단계에서도 하지 않는다(guards.sent=0). "
             "이전 실행에서 분석하지 못한 원문(수집만 됨·실패)은 이번 실행에서 다시 처리한다. "
-            "결과의 steps·schedule·warnings를 그대로 인용하고, 수치를 새로 추정하지 않는다."),
+            "결과의 steps·schedule·warnings를 그대로 인용하고, 수치를 새로 추정하지 않는다. "
+            "데모 세션: demo 객체(action=link|status|reset)를 보내면 Agent를 돌리지 않고 연결·상태·초기화만 한다."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "now": {"type": "string"},
+                "demo": {
+                    "type": "object",
+                    "description": ("v0.5 데모 세션 연산. link = 연결 코드로 이 대화를 테넌트에 묶기, "
+                                    "status = 현재 테넌트·세대·승인 대기 확인, reset = 초기화(세대 증가, "
+                                    "이전 승인 요청 무효)."),
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["link", "status", "reset"]},
+                        "link_code": {"type": "string", "description": "6자 연결 코드"},
+                    },
+                },
                 "mail_days": {"type": "integer", "default": 7, "minimum": 1, "maximum": 90},
                 "calendar_days": {"type": "integer", "default": 30, "minimum": 1, "maximum": 180},
                 "max_items": {"type": "integer", "default": 10, "minimum": 1, "maximum": 40,
@@ -357,6 +389,17 @@ TOOL_NAMES = [t["name"] for t in TOOL_SPECS]
 READ_TOOLS = ("collect_sources", "fetch_mail_attachment", "search_drive_files",
               "read_drive_file", "compute_risk_and_schedule")
 
+# v0.5 — 모든 도구가 같은 연결 코드 입력을 받는다. 데모 모드에서 이 코드가 대화를 테넌트에 묶는다.
+for _spec in TOOL_SPECS:
+    _props = _spec["inputSchema"].setdefault("properties", {})
+    _props["link_code"] = {
+        "type": "string",
+        "description": ("데모 연결 코드(6자, 혐동 문자 0·O·1·l·I 제외). "
+                        "데모 모드에서 이 대화를 테넌트에 이어 준다(승인 권한 없음).")}
+
+# 승인 상태를 바꾸는 MCP 도구는 없다 — 승인은 웹페이지 POST로만 이뤄진다.
+APPROVAL_TOOLS = ()
+
 
 def manifest() -> list[dict]:
     return TOOL_SPECS
@@ -368,18 +411,31 @@ class ToolContext:
     시각은 두 가지로 나눈다(P0-2).
       · `demo_now(args)` — 호출자가 넘긴 `now`. 마감·점수·일정 **계산**과 데모에만 쓴다.
       · `security_now()` — 서버 실제 시각. 승인 토큰 만료·발송 한도·감사 로그에 쓴다.
+
+    v0.5 데모 테넌트(`tenants`)가 있으면 도구 호출마다 연결 코드(또는 이미 연결된 대화)로
+    테넌트를 찾아 그 테넌트 저장소만 건드린다. 테넌트에 묶인 컨텍스트는 호출 시작 시의 세대
+    번호를 기억하고, reset으로 세대가 바뀌면 load·save 단계에서 거부된다.
     """
 
-    def __init__(self, store, sources=None, clock=None, settings: dict | None = None):
+    def __init__(self, store, sources=None, clock=None, settings: dict | None = None,
+                 tenant=None, generation: int | None = None, tenants=None,
+                 security_clock=None):
         self.store = store
         self.sources = sources
         self.clock = clock or T.now_ms
+        self.security_clock = security_clock
         self.settings = settings if isinstance(settings, dict) else {}
+        self.tenant = tenant
+        self.generation = generation
+        self.tenants = tenants
 
     # ---------------------------------------------------------------- 시각
     def security_now(self) -> int:
-        """서버 실제 시각 — 보안 판정(토큰 만료·발송 한도·감사 로그)의 유일한 기준."""
-        return int(self.clock())
+        """서버 실제 시각 — 보안 판정(토큰 만료·발송 한도·감사 로그)의 유일한 기준.
+
+        데모 테넌트도 승인 토큰 만료는 **서버 실제 시각**으로 본다(데모 기준시각과 구분).
+        """
+        return int(self.security_clock() if self.security_clock is not None else self.clock())
 
     def demo_now(self, args: dict) -> int:
         """계산·데모용 시각 — 호출자가 준 `now`(없으면 서버 시각)."""
@@ -395,15 +451,36 @@ class ToolContext:
         """하위 호환 이름 — 계산용 시각(`demo_now`)과 같다."""
         return self.demo_now(args)
 
+    # ---------------------------------------------------------------- 세대(데모)
+    def _check_generation(self) -> None:
+        """reset으로 세대가 바뀐 뒤 도착한 저장을 막는다(v0.5).
+
+        이미 초기화된 테넌트의 새 상태를 옛 실행이 덮어쓰지 못하게 한다.
+        """
+        if self.tenant is None or self.generation is None:
+            return
+        if int(getattr(self.tenant, "generation", 0)) != int(self.generation):
+            raise MagamError(
+                E_STALE_GENERATION,
+                "데모가 초기화되어 이전 세대의 작업 결과는 저장하지 않습니다(새 세대 상태를 바꾸지 않음). "
+                "연결 코드를 다시 확인하고 새 기준으로 다시 실행해 주세요.")
+
     # ---------------------------------------------------------------- 저장
     def tx(self):
-        """load→modify→save를 직렬화하는 트랜잭션 잠금(P0-3)."""
+        """load→modify→save를 직렬화하는 트랜잭션 잠금(P0-3).
+
+        데모 테넌트는 테넌트별 잠금을 쓴다 — 다른 테넌트(심사위원 세션)의 호출과 섞이지 않는다.
+        """
+        if self.tenant is not None:
+            return self.tenant.lock
         return transaction(self.store)
 
     def load(self) -> dict:
+        self._check_generation()
         return self.store.load()
 
     def save(self, doc: dict) -> None:
+        self._check_generation()
         self.store.save(doc)
 
     def require_confirm_approval(self) -> bool:
@@ -419,12 +496,23 @@ def precheck(ctx: ToolContext, name: str, args: dict) -> None:
         # 여기서 예외로 끊으면 '충돌 기록'이 사라져 사용자가 확인할 근거를 잃는다.
         return
     if name == "execute_delegated_task" and args.get("action") == "approve":
+        if ctx.tenant is not None:
+            # v0.5 — 데모 테넌트에서 승인은 **LLM 바깥 웹페이지에서만**. 도구로는 승인 상태를 만들 수 없다.
+            raise MagamError(
+                E_APPROVAL_REQUIRED,
+                "승인은 LLM 바깥 웹페이지에서만 이뤄집니다. 데모 시작 페이지의 승인함에서 승인해 주세요.",
+                detail={"web_approval_required": True,
+                        "url": (ctx.settings.get("public_base_url") or "") + "/demo"})
         doc = ctx.load()
         sec = ctx.security_now()          # 토큰 만료는 서버 실제 시각으로만 판정한다
         scope = core.approval_scope(doc, args.get("deadline_id"), "approve")
         core._require_approval(args.get("approval"), scope, ctx.settings, now=sec, doc=doc)
         return
     if name == "confirm_submission" and ctx.require_confirm_approval():
+        if ctx.tenant is not None:
+            # v0.5 — 데모 테넌트의 접수 완료는 웹 승인 경로(open_confirm_request)가 검증한다.
+            # 도구 자체는 완료를 기록하지 않고 '검증 후 승인 요청'까지만 만든다.
+            return
         doc = ctx.load()
         evidence = args.get("evidence") or {}
         # 승인 범위에 완료 처리할 작업 목록을 포함한다 — 승인 뒤 목록이 바뀌면 토큰이 통하지 않는다.
@@ -451,12 +539,49 @@ def precheck(ctx: ToolContext, name: str, args: dict) -> None:
         return
 
 
+# =========================================================================== 데모 테넌트 라우팅
+def _resolve_tenant_ctx(ctx: ToolContext, args: dict, conversation: str | None) -> ToolContext:
+    """연결 코드(또는 이미 묶인 대화)로 데모 테넌트를 찾아 그 테넌트 컨텍스트로 바꾼다.
+
+    - 코드가 없거나 틀리면 **상태를 바꾸지 않고** 고정 문구로 거절한다.
+    - 이미 다른 테넌트에 묶인 대화에 남의 코드를 보내도 고정 문구로 거절한다.
+    """
+    tenants = ctx.tenants
+    code = args.pop("link_code", None)
+    demo_op = args.get("demo") if isinstance(args.get("demo"), dict) else None
+    if not code and demo_op:
+        code = demo_op.get("link_code")
+    if isinstance(code, str):
+        code = code.strip()
+    tenant = tenants.bound(conversation) if conversation else None
+    picked = None
+    if code:
+        picked = tenants.by_code(code)
+        if picked is None:
+            raise MagamError(E_LINK_CODE, LINK_CODE_ERROR)
+    if tenant is not None and picked is not None and tenant.tenant_id != picked.tenant_id:
+        raise MagamError(E_LINK_CODE, LINK_CODE_ERROR)
+    tenant = tenant or picked
+    if tenant is None:
+        raise MagamError(E_LINK_CODE, LINK_CODE_ERROR)
+    if picked is not None and conversation:
+        tenants.bind(conversation, tenant)
+    child = tenant.context(ctx)
+    # 데모 세션 연산(link·status·reset)이 같은 관리자를 쓸 수 있게 한다.
+    # AgentRunner 내부 컨텍스트에는 전달되지 않는다(중복 해석 금지).
+    child.tenants = tenants
+    return child
+
+
 # =========================================================================== 디스패치
-def dispatch(ctx: ToolContext, name: str, args: dict | None = None) -> dict:
-    args = args or {}
+def dispatch(ctx: ToolContext, name: str, args: dict | None = None,
+             conversation: str | None = None) -> dict:
+    args = dict(args or {})
     try:
         if name not in TOOL_NAMES:
             raise MagamError(E_INPUT, f"알 수 없는 도구입니다: {name}")
+        if ctx.tenants is not None and ctx.tenant is None:
+            ctx = _resolve_tenant_ctx(ctx, args, conversation)
         precheck(ctx, name, args)
         handler = {
             "collect_sources": _collect,
@@ -530,10 +655,21 @@ def _read_drive(ctx: ToolContext, args: dict) -> dict:
 
 def _upsert(ctx: ToolContext, args: dict) -> dict:
     now = ctx.now(args)
+    user_edit = args.get("user_edit")
+    if isinstance(user_edit, dict):
+        # v0.5 — 사용자가 작업시간·마감 시각을 고쳐 재계산한다(계획 버전만 오른다).
+        doc = ctx.load()
+        result = core.set_user_plan(doc, str(user_edit.get("deadline_id") or args.get("deadline_id") or ""),
+                                    now, due=user_edit.get("due"),
+                                    tasks=user_edit.get("tasks"))
+        ctx.save(doc)
+        result["message"] = ("사용자가 계획을 수정했습니다. 계획 버전만 올라가고 "
+                             "이미 승인된 초안의 검토 결과는 그대로 유지됩니다.")
+        return result
     extraction = args.get("extraction")
     source = args.get("source")
     if not isinstance(extraction, dict) or not isinstance(source, dict):
-        raise MagamError(E_INPUT, "extraction과 source는 객체여야 합니다.")
+        raise MagamError(E_INPUT, "extraction과 source는 객체여야 합니다(사용자 수정은 user_edit로 보내세요).")
     doc = ctx.load()
     result = core.upsert_deadline(doc, extraction, source, now,
                                   change=args.get("change"), plan=args.get("plan"),
@@ -554,6 +690,9 @@ def _compute(ctx: ToolContext, args: dict) -> dict:
     ctx.save(doc)      # refresh_overdue·중단 복구 결과를 남긴다
     # 어떤 공휴일·점유 스냅샷으로 계산했는지 응답에 남긴다(Agent와 같은 입력 공유 확인용).
     result.setdefault("time_model", {})["snapshot"] = ctx.settings.get("time_snapshot")
+    if ctx.tenant is not None and ctx.tenants is not None:
+        # 승인 **상태 조회**만 — 승인코드·토큰·세션 쿠키는 담기지 않는다.
+        result["approvals"] = ctx.tenants.approval_status(ctx.tenant)
     return result
 
 
@@ -577,6 +716,13 @@ def _execute(ctx: ToolContext, args: dict) -> dict:
     ctx.save(doc)
     if builder is not None and args.get("action") == "run":
         result["material_based"] = any(bool(a.get("material_based")) for a in result.get("artifacts", []))
+    if ctx.tenant is not None and ctx.tenants is not None and args.get("action") == "run":
+        # 승인 대기 초안 → 웹 승인함에 올릴 **승인 요청**을 만든다(URL만 돌려준다).
+        requests = ctx.tenants.open_draft_requests(ctx.tenant)
+        if requests:
+            result["approval_requests"] = requests
+            result["approval_hint"] = ("승인은 채팅이 아니라 데모 시작 페이지의 승인함"
+                                       "(또는 승인 링크)에서만 이뤄집니다.")
     return result
 
 
@@ -638,7 +784,23 @@ def _save_after_send(ctx: ToolContext, doc: dict, result: dict, sec: int) -> dic
 
 
 def _run_agent(ctx: ToolContext, args: dict) -> dict:
-    """`run_agent_cycle` — AgentRunner 한 바퀴(읽기·초안·승인 대기까지)."""
+    """`run_agent_cycle` — AgentRunner 한 바퀴(읽기·초안·승인 대기까지).
+
+    v0.5 — `demo` 객체가 오면 Agent를 돌리지 않고 데모 세션 연산만 한다.
+      `{"action": "link"}`          연결 코드로 이 대화를 테넌트에 묶는다(코드는 dispatch가 이미 ѳ결했다)
+      `{"action": "status"}`        대화가 묶인 테넌트·세대·승인 대기 수를 본다
+      `{"action": "reset"}`         초기화 — 세대를 올리고 승인 요청을 무효화한다(새 데모 상태)
+    """
+    demo_op = args.get("demo") if isinstance(args.get("demo"), dict) else None
+    if demo_op:
+        action = str(demo_op.get("action") or "status").strip().lower()
+        if action not in ("link", "status", "reset"):
+            raise MagamError(E_INPUT, "demo.action은 link·status·reset 중 하나여야 합니다.")
+        if ctx.tenant is None:
+            raise MagamError(E_LINK_CODE, LINK_CODE_ERROR)
+        if action == "reset":
+            return ctx.tenants.reset(ctx.tenant)
+        return ctx.tenants.session_status(ctx.tenant, action=action)
     from .agent import AgentRunner
     from . import llm as llm_mod
     now = ctx.now(args)
@@ -647,12 +809,12 @@ def _run_agent(ctx: ToolContext, args: dict) -> dict:
     # 이어지는 개별 compute 호출이 같은 스냅샷으로 쓴다(P1-1).
     ctx.settings.setdefault("llm", llm)
     runner = AgentRunner(ctx.store, ctx.sources, llm=llm, clock=ctx.clock,
-                         settings=ctx.settings)
+                         settings=ctx.settings, tenant=ctx.tenant, generation=ctx.generation)
     max_items = args.get("max_items")
     max_items = 10 if max_items is None else max(1, min(int(max_items), schema.MAX_ITEMS))
     drafts = args.get("drafts")
     drafts = 2 if drafts is None else max(0, int(drafts))
-    return runner.run_cycle(
+    result = runner.run_cycle(
         now=now,
         mail_days=int(args.get("mail_days") or 7),
         calendar_days=int(args.get("calendar_days") or 30),
@@ -661,11 +823,21 @@ def _run_agent(ctx: ToolContext, args: dict) -> dict:
         auto_run=bool(args.get("auto_run", True)),
         include_attachments=bool(args.get("include_attachments", True)),
         drafts=drafts)
+    if ctx.tenant is not None and ctx.tenants is not None and result.get("ok"):
+        requests = ctx.tenants.open_draft_requests(ctx.tenant)
+        if requests:
+            result["approval_requests"] = requests
+            result["approval_hint"] = ("승인은 채팅이 아니라 데모 시작 페이지의 승인함"
+                                       "(또는 승인 링크)에서만 이뤄집니다.")
+    return result
 
 
 def _confirm(ctx: ToolContext, args: dict) -> dict:
     now = ctx.now(args)
     doc = ctx.load()
+    if ctx.tenant is not None:
+        # v0.5 — 접수 완료(접수 확정·사용자 확인)는 웹 승인 뒤에만 기록된다.
+        return ctx.tenants.open_confirm_request(ctx.tenant, doc, args, now)
     result = core.confirm_submission(doc, args.get("deadline_id"), args.get("submitted_at"),
                                      args.get("evidence") or {}, now,
                                      approval=args.get("approval"), settings=ctx.settings,

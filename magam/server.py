@@ -22,17 +22,18 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from . import __version__, tools
+from . import __version__, demo, tools
 from . import timeutil as T
 from .adapters import JsonStore, NotionStore, from_env
-from .errors import E_APPROVAL_REQUIRED, E_INPUT, E_SOURCE_AUTH, MagamError
+from .errors import E_APPROVAL_REQUIRED, E_INPUT, E_LINK_CODE, E_SOURCE_AUTH, MagamError
 
 def core_confirm_required(settings: dict) -> bool:
     """접수 확인에 사용자 승인이 필요한지(설정/비밀키 기준)."""
@@ -56,7 +57,8 @@ class App:
     """
 
     def __init__(self, store, sources, token: str = "", demo_mode: bool = True, llm=None,
-                 sender=None, allow_insecure: bool = False, approval_secret: str | None = None):
+                 sender=None, allow_insecure: bool = False, approval_secret: str | None = None,
+                 tenants: "demo.DemoManager | None" = None):
         self.store = store
         self.sources = sources
         self.token = (token or "").strip()
@@ -99,6 +101,7 @@ class App:
             "require_send_approval": os.environ.get("MAGAM_REQUIRE_SEND_APPROVAL", "0") in ("1", "true", "True"),
             "llm": llm,
             "demo_mode": demo_mode,
+            "public_base_url": os.environ.get("MAGAM_PUBLIC_BASE_URL", "").strip().rstrip("/"),
         }
         if self.real_mode:
             # 실운영에서는 접수 확인 승인을 끄지 못하게 서버가 강제한다(환경변수 0도 무시).
@@ -110,6 +113,14 @@ class App:
             settings["require_confirm_approval"] = False
         # 이 딕셔너리는 AgentRunner와 공유된다(공휴일·점유 스냅샷 포함, P1-1).
         self.ctx = tools.ToolContext(store, sources, settings=settings)
+        # v0.5 — 데모 테넌트(연결 코드·세션 쿠키·웹 승인). 있으면 모든 상태 도구가 테넌트 단위로 격리된다.
+        self.tenants = tenants
+        if tenants is not None:
+            self.ctx.tenants = tenants
+            if tenants.public_base_url:
+                self.ctx.settings["public_base_url"] = tenants.public_base_url
+            else:
+                tenants.public_base_url = self.ctx.settings.get("public_base_url") or ""
 
     def health(self) -> dict:
         return {
@@ -124,6 +135,8 @@ class App:
             "auth": "required" if self.require_token else ("enabled" if self.token else "none"),
             "send_adapter": getattr(self.sender, "name", None) if self.sender else None,
             "confirm_approval": bool(core_confirm_required(self.ctx.settings)),
+            "demo_tenants": self.tenants is not None,
+            "demo_start": "/demo" if self.tenants is not None else None,
             "store_capabilities": (self.store.capabilities()
                                    if hasattr(self.store, "capabilities") else {"backend": self.store_name}),
             "security_now": T.to_iso(T.now_ms()),
@@ -141,7 +154,7 @@ class App:
             return "unavailable"
 
     # ---------------------------------------------------------------- Agent 한 바퀴
-    def run_agent(self, args: dict | None = None) -> dict:
+    def run_agent(self, args: dict | None = None, ctx: tools.ToolContext | None = None) -> dict:
         """`POST /agent/run` — 읽기·초안까지만. 발송·제출 플래그는 받지 않는다."""
         from .agent import AgentRunner
         from .llm import from_env
@@ -152,9 +165,11 @@ class App:
             if parsed is None:
                 raise MagamError(E_INPUT, f"now를 읽을 수 없습니다: {args.get('now')!r}")
             now = parsed
+        base = ctx or self.ctx
         runner = AgentRunner(
-            self.store, self.sources, llm=self.llm or from_env(),
-            settings=self.ctx.settings)          # 복사하지 않는다 — 시간 입력 공유(P1-1)
+            base.store, base.sources, llm=self.llm or from_env(),
+            settings=base.settings,          # 복사하지 않는다 — 시간 입력 공유(P1-1)
+            tenant=base.tenant, generation=base.generation)
         max_items = 10 if args.get("max_items") is None else max(1, min(int(args["max_items"]), 40))
         drafts = 2 if args.get("drafts") is None else max(0, int(args["drafts"]))
         return runner.run_cycle(
@@ -202,8 +217,26 @@ def build_app() -> App:
     else:
         from .adapters.google_sources import from_env as google_from_env
         sources = google_from_env()
+    tenants = None
+    if os.environ.get("MAGAM_DEMO_TENANTS", "").strip().lower() in ("1", "true", "yes", "on"):
+        # 데모 테넌트 — 심사위원이 같은 시연을 서로 격리해 처음부터 반복할 수 있게 한다.
+        root = os.environ.get("MAGAM_DEMO_DIR", "").strip() or None
+        base_now = None
+        raw_base = os.environ.get("MAGAM_DEMO_BASE_NOW", "").strip()
+        if raw_base:
+            parsed = T.parse_iso(raw_base)
+            if parsed is None:
+                raise MagamError(E_INPUT, f"MAGAM_DEMO_BASE_NOW를 읽을 수 없습니다: {raw_base!r}")
+            base_now = parsed
+        tenants = demo.DemoManager(root=root, base_now=base_now,
+                                   daily_hours=float(os.environ.get("MAGAM_DEMO_DAILY_HOURS")
+                                                     or demo.DEFAULT_DAILY_HOURS),
+                                   ttl_minutes=int(os.environ.get("MAGAM_DEMO_APPROVAL_TTL_MINUTES")
+                                                   or demo.DEFAULT_TTL_MINUTES),
+                                   public_base_url=os.environ.get("MAGAM_PUBLIC_BASE_URL", ""))
     return App(store, sources, token=token, approval_secret=approval_secret,
-               demo_mode=os.environ.get("MAGAM_DEMO_MODE", "1") not in ("0", "false", "False"))
+               demo_mode=os.environ.get("MAGAM_DEMO_MODE", "1") not in ("0", "false", "False"),
+               tenants=tenants)
 
 
 # =========================================================================== HTTP 핸들러
@@ -238,6 +271,68 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # ------------------------------------------------------------------ 데모 웹(HTML)
+    def _send_html(self, status: int, text: str, extra_headers: dict | None = None) -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                         "frame-ancestors 'none'; base-uri 'none'")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _cookie(self, name: str) -> str | None:
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            if key.strip() == name:
+                return value.strip()
+        return None
+
+    def _cookie_secure(self) -> bool:
+        """세션 쿠키 Secure 속성 — HTTPS 프록시면 항상, 로컬 HTTP 테스트는 설정으로만 해제."""
+        env = os.environ.get("MAGAM_DEMO_COOKIE_SECURE")
+        if env is not None and env.strip() != "":
+            return env.strip().lower() not in ("0", "false", "no", "off")
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+        if proto == "http":
+            return False
+        return True
+
+    def _form(self) -> dict:
+        """application/x-www-form-urlencoded — 본문·비밀번호를 로그에 남기지 않는다."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        if length > MAX_BODY:
+            raise MagamError(E_INPUT, "요청 본문이 너무 큽니다.")
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype:
+            try:
+                data = json.loads(raw or "{}")
+            except json.JSONDecodeError as exc:
+                raise MagamError(E_INPUT, f"JSON 본문을 읽을 수 없습니다: {exc}") from exc
+            return data if isinstance(data, dict) else {}
+        parsed = parse_qs(raw, keep_blank_values=True)
+        return {k: (v[0] if isinstance(v, list) and v else "") for k, v in parsed.items()}
+
+    def _query(self) -> dict:
+        parsed = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        return {k: (v[0] if v else "") for k, v in parsed.items()}
+
     def _authorized(self) -> bool:
         token = (self.app.token or "").strip()
         if not token:
@@ -266,7 +361,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send(204, None)
 
     def do_GET(self):            # noqa: N802
-        path = urlparse(self.path).path.rstrip("/") or "/"
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        # ---- 데모 웹페이지는 MCP 자격 증명 없이 열린다(심사위원이 로그인 없이 시연).
+        if self.app.tenants is not None and path in ("/demo", "/start"):
+            return self._demo_start(new=self._query().get("new") in ("1", "true"))
+        if self.app.tenants is not None and path.startswith("/approve/"):
+            return self._demo_approve_get(path[len("/approve/"):])
+        if self.app.tenants is not None and path == "/demo/state":
+            return self._demo_state()
         if path == "/health":
             self._send(200, self.app.health())
             return
@@ -292,6 +395,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):           # noqa: N802
         path = urlparse(self.path).path.rstrip("/") or "/"
+        # ---- 데모 승인·초기화 POST는 세션 쿠키 + CSRF로만 인증한다(MCP 토큰으로는 불가).
+        if self.app.tenants is not None and (path == "/demo/approve" or path == "/demo/reset"
+                                            or path.startswith("/approve/")):
+            return self._demo_post(path)
         if not self._authorized():
             self._send(401, {"ok": False, "error": {"code": "E_SOURCE_AUTH",
                                                     "message": "토큰이 필요합니다.", "retryable": False}})
@@ -307,8 +414,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/agent/run":
             try:
+                ctx = self._tenant_ctx_from(body, header_name="X-Magam-Link-Code")
                 with self.app.tx_lock:            # P0-3: 상태 변경 직렬화
-                    result = self.app.run_agent(body)
+                    result = self.app.run_agent(body, ctx=ctx)
             except MagamError as exc:
                 self._send(400, exc.to_dict())
                 return
@@ -316,6 +424,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/tools/"):
             name = path[len("/tools/"):]
+            base = self._absolute_base()
+            if base and not self.app.ctx.settings.get("public_base_url"):
+                self.app.ctx.settings["public_base_url"] = base
             with self.app.tx_lock:                # P0-3: 상태 변경 직렬화
                 result = tools.dispatch(self.app.ctx, name, body)
             status = 200 if result.get("ok") else 400
@@ -323,6 +434,127 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"ok": False, "error": {"code": "E_NOT_FOUND",
                                                 "message": f"없는 경로입니다: {path}", "retryable": False}})
+
+    # ------------------------------------------------------------------ 데모
+    def _require_tenants(self) -> "demo.DemoManager":
+        if self.app.tenants is None:
+            raise MagamError(E_INPUT, "데모 테넌트가 켜져 있지 않습니다(MAGAM_DEMO_TENANTS=1).")
+        return self.app.tenants
+
+    def _tenant_ctx_from(self, body: dict, header_name: str = "X-Magam-Link-Code"):
+        """테넌트가 켜져 있으면 연결 코드로 그 테넌트 컨텍스트를 만든다(/agent/run 경로)."""
+        if self.app.tenants is None:
+            return None
+        mgr = self.app.tenants
+        code = (body or {}).get("link_code") or self.headers.get(header_name) or ""
+        tenant = mgr.by_code(str(code).strip()) if code else None
+        if tenant is None:
+            raise MagamError(E_LINK_CODE, demo.LINK_CODE_ERROR)
+        return tenant.context(self.app.ctx)
+
+    def _demo_start(self, new: bool = False) -> None:
+        mgr = self._require_tenants()
+        cookie = self._cookie(demo.SESSION_COOKIE)
+        tenant = mgr.by_session(cookie)
+        created = False
+        if tenant is None or new:
+            tenant = mgr.create()
+            created = True
+        note = ""
+        query = self._query()
+        if query.get("done") == "approve":
+            note = "승인 처리가 완료되었습니다. 채팅으로 돌아가 결과를 확인하세요."
+        elif query.get("done") == "reset":
+            note = "데모를 초기화했습니다. 이전 승인 요청과 늦게 끝난 초안 생성은 새 상태를 바꾸지 못합니다."
+        elif query.get("reset"):
+            note = ""
+        if query.get("invalid"):
+            note = query.get("invalid")[:300]
+        pending = mgr.pending_for_page(tenant)
+        headers = {}
+        if created:
+            headers["Set-Cookie"] = demo.cookie_header(tenant, secure=self._cookie_secure())
+        self._send_html(200, demo.page_start(tenant, pending, generation_note=note), headers)
+
+    def _demo_approve_get(self, request_id: str) -> None:
+        mgr = self._require_tenants()
+        tenant = mgr.by_session(self._cookie(demo.SESSION_COOKIE))
+        request_id = request_id.strip()
+        reason = ""
+        if self._query().get("invalid"):
+            reason = self._query().get("invalid")[:300]
+        if tenant is None:
+            # 쿠키 없음 — 요약만. 초안 전문·버튼·토큰은 결코 내보내지 않는다.
+            req = mgr.find_any(request_id)
+            return self._send_html(200, demo.page_approve(req, owned=False))
+        req = mgr.detail_for_page(tenant, request_id)
+        if req is None:
+            # 다른 테넌트의 요청이거나 없는 요청 — 존재 여부도 알리지 않는다.
+            return self._send_html(404, demo.page_approve(None, owned=False))
+        self._send_html(200, demo.page_approve(req, owned=True, reason=reason))
+
+    def _demo_state(self) -> None:
+        """승인함 자동 갱신용 JSON — 쿠키 소유 탭에만 대기 목록을 준다(토큰·CSRF 없음)."""
+        mgr = self._require_tenants()
+        tenant = mgr.by_session(self._cookie(demo.SESSION_COOKIE))
+        if tenant is None:
+            self._send(403, {"ok": False, "error": {"code": E_APPROVAL_REQUIRED,
+                                                    "message": "데모 시작 페이지에서 승인하세요.",
+                                                    "retryable": False}})
+            return
+        rows = [{k: v for k, v in row.items() if k in
+                 ("request_id", "action", "action_ko", "deadline_id", "deadline_name",
+                  "content_hash", "draft_version", "expires_at")}
+                for row in mgr.pending_for_page(tenant)]
+        self._send(200, {"ok": True, "generation": tenant.generation, "pending": rows,
+                         "count": len(rows)})
+
+    def _demo_post(self, path: str) -> None:
+        mgr = self._require_tenants()
+        tenant = mgr.by_session(self._cookie(demo.SESSION_COOKIE))
+        try:
+            form = self._form()
+        except MagamError as exc:
+            return self._send_html(400, demo.page_result(False, "요청을 읽을 수 없습니다", exc.message))
+        if tenant is None:
+            return self._send_html(403, demo.page_result(
+                False, "승인할 수 없습니다",
+                "이 브라우저에는 데모 세션 쿠키가 없습니다. 데모 시작 페이지에서 승인하세요."))
+        if path == "/demo/reset":
+            csrf = str(form.get("csrf") or "")
+            if not csrf or not hmac.compare_digest(csrf, tenant.admin_csrf):
+                return self._send_html(403, demo.page_result(
+                    False, "초기화할 수 없습니다", "CSRF 토큰이 맞지 않습니다. 페이지를 새로 열어 주세요."))
+            mgr.reset(tenant)
+            return self._send_redirect("/demo?done=reset")
+        request_id = form.get("request_id") or (path[len("/approve/"):] if path.startswith("/approve/") else "")
+        try:
+            mgr.apply(tenant, str(request_id), form.get("csrf"), form.get("action"))
+        except MagamError as exc:
+            return self._send_html(403, demo.page_result(False, "승인할 수 없습니다", exc.message))
+        return self._send_redirect("/demo?done=approve")
+
+    def _send_redirect(self, location: str, status: int = 303) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _absolute_base(self) -> str:
+        """채팅에 돌려줄 승인 링크의 기본 주소 — 설정이 없으면 요청 헤드를 쓴다."""
+        configured = (self.app.ctx.settings.get("public_base_url") or "").strip()
+        if configured:
+            return configured.rstrip("/")
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return ""
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        scheme = proto if proto in ("http", "https") else "https"
+        base = f"{scheme}://{host}"
+        if self.app.tenants is not None and not self.app.tenants.public_base_url:
+            self.app.tenants.public_base_url = base
+        return base
 
     # ------------------------------------------------------------------ MCP
     def _handle_mcp(self, body) -> None:
@@ -348,12 +580,17 @@ class Handler(BaseHTTPRequestHandler):
         is_notification = "id" not in message
 
         if method == "initialize":
+            instructions = ("마감지킴이 — 마감을 지킬 수 있게 만드는 개인 PM 도구. "
+                            "날짜·점수·누적·발송 판정은 도구가 계산하고, 모델은 문장에서 근거만 뽑는다.")
+            if self.app.tenants is not None:
+                instructions += (" 데모 모드: 사용자가 준 6자 연결 코드를 모든 도구 호출의 "
+                                 "link_code로 보내 이 대화를 데모에 이어라. 승인은 도구로 할 수 없고, "
+                                 "승인 요청의 url(데모 시작 페이지 승인함·승인 링크)에서 사용자가 한다.")
             result = {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
-                "instructions": ("마감지킴이 — 마감을 지킬 수 있게 만드는 개인 PM 도구. "
-                                 "날짜·점수·누적·발송 판정은 도구가 계산하고, 모델은 문장에서 근거만 뽑는다."),
+                "instructions": instructions,
             }
             return None if is_notification else {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
@@ -371,8 +608,12 @@ class Handler(BaseHTTPRequestHandler):
         if method == "tools/call":
             name = params.get("name")
             arguments = params.get("arguments") or {}
+            base = self._absolute_base()
+            if base and not self.app.ctx.settings.get("public_base_url"):
+                self.app.ctx.settings["public_base_url"] = base
             with self.app.tx_lock:                # P0-3: 상태 변경 직렬화
-                result = tools.dispatch(self.app.ctx, name, arguments)
+                result = tools.dispatch(self.app.ctx, name, arguments,
+                                        conversation=self.headers.get("Mcp-Session-Id"))
             text = json.dumps(result, ensure_ascii=False)
             return {"jsonrpc": "2.0", "id": msg_id, "result": {
                 "content": [{"type": "text", "text": text}],
@@ -395,7 +636,9 @@ def _index_text() -> str:
     lines = [f"{SERVER_NAME} v{__version__} — 마감지킴이 MCP 서버", "",
              "GET  /health   상태", "GET  /tools    도구 스키마", "POST /tools/<name>  도구 호출",
              "POST /agent/run  LLM 자율 루프 1바퀴(읽기·초안·승인대기까지만)",
-             "POST /mcp      MCP(JSON-RPC 2.0, Streamable HTTP)", "", "도구:"]
+             "POST /mcp      MCP(JSON-RPC 2.0, Streamable HTTP)",
+             "GET  /demo     데모 시작 페이지(연결 코드·승인함) — 로그인 없음",
+             "GET  /approve/<request_id>  승인 페이지(세션 쿠키 필요)", "", "도구:"]
     for t in tools.manifest():
         lines.append(f"- {t['name']}: {t['description'].splitlines()[0]}")
     return "\n".join(lines) + "\n"
