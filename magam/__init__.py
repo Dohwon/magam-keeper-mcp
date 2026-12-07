@@ -12,5 +12,7 @@
   server    표준 라이브러리 HTTP + MCP Streamable HTTP + /demo·/approve 웹페이지
 """
 
-__version__ = "0.5.0"
+# 0.5.1 — 데모 시드에 하루 제출 2회 제한 시나리오(1차 11:30 · 2차 21:00)와
+#         daily_limit·constraints 표시 추가(동작·도구 수는 그대로).
+__version__ = "0.5.1"
 __all__ = ["__version__"]
