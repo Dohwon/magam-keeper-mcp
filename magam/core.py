@@ -764,6 +764,21 @@ def _validate_extraction(extraction: dict) -> dict:
     recoverable = facts.get("recoverable") or "unknown"
     if recoverable not in schema.RECOVERABLE:
         raise MagamError(E_PARSE, f"recoverable 값이 올바르지 않습니다: {recoverable}")
+    # 하루 제출 횟수 제한·배분 규칙(선택) — 없으면 그대로 두고, 있으면 범위를 검증한다.
+    daily_limit = facts.get("daily_limit")
+    if daily_limit is not None:
+        if (isinstance(daily_limit, bool) or not isinstance(daily_limit, int)
+                or not (schema.DAILY_LIMIT_MIN <= daily_limit <= schema.DAILY_LIMIT_MAX)):
+            raise MagamError(E_PARSE,
+                             f"daily_limit은 {schema.DAILY_LIMIT_MIN}~{schema.DAILY_LIMIT_MAX}의 "
+                             f"정수여야 합니다: {daily_limit!r}")
+        facts["daily_limit"] = daily_limit
+    constraints = facts.get("constraints")
+    if constraints is not None:
+        if not isinstance(constraints, list) or any(not isinstance(c, str) for c in constraints):
+            raise MagamError(E_PARSE, "constraints는 문장 배열이어야 합니다.")
+        cleaned = [c.strip()[:schema.MAX_CONSTRAINT_CHARS] for c in constraints if c.strip()]
+        facts["constraints"] = cleaned[:schema.MAX_CONSTRAINTS]
     return facts
 
 
@@ -845,6 +860,8 @@ def _deadline_summary(deadline: dict) -> dict:
         "status": deadline.get("status"),
         "status_ko": schema.STATUS.get(deadline.get("status")),
         "needs_confirm": bool(deadline.get("needs_confirm")),
+        "daily_limit": deadline.get("daily_limit"),
+        "constraints": list(deadline.get("constraints") or []),
         "source_count": len(deadline.get("source_ids") or []),
         "task_count": len(deadline.get("tasks") or []),
         "conflict_count": len(deadline.get("conflict") or []),
@@ -871,6 +888,9 @@ def _merge_meta_sync(doc: dict, deadline: dict) -> None:
         "conflict": deadline.get("conflict", []),
         "applied": deadline.get("applied", {}),
         "on_time": deadline.get("on_time"),
+        # 하루 횟수 제한·배분 규칙(19속성 밖 판단 재료) — Notion 저장소가 다시 읽어 붙인다.
+        "daily_limit": deadline.get("daily_limit"),
+        "constraints": list(deadline.get("constraints") or []),
     })
 
 
@@ -964,7 +984,9 @@ def upsert_deadline(doc: dict, extraction: dict, source: dict, now: int,
             recoverable=facts.get("recoverable") or "unknown",
             trust=trust, due_mode=due_info["mode"],
             due_text=(facts.get("due") or {}).get("relative_text") or "",
-            needs_confirm=needs_confirm, tasks=tasks)
+            needs_confirm=needs_confirm, tasks=tasks,
+            daily_limit=facts.get("daily_limit"),
+            constraints=facts.get("constraints"))
         deadline["evidence_quote"] = (extraction.get("evidence_quote") or "")[:200]
         deadline["questions"] = plan["questions"]
         deadline["applied"][source_id] = due_ms
@@ -1000,6 +1022,15 @@ def upsert_deadline(doc: dict, extraction: dict, source: dict, now: int,
         existing["evidence_quote"] = (extraction.get("evidence_quote") or "")[:200]
     if plan["questions"] and not existing.get("questions"):
         existing["questions"] = plan["questions"]
+    # 하루 횟수 제한·제약 문장은 뒤에 온 출처에서 처음 확인되면 채운다(이미 있으면 유지).
+    if facts.get("daily_limit") and not existing.get("daily_limit"):
+        existing["daily_limit"] = facts["daily_limit"]
+        schema.history_push(doc, deadline_id, now, "inference",
+                            f"하루 {facts['daily_limit']}회 제한 확인 · 시간 배분 제약을 계획에 반영")
+    known_constraints = [c for c in (existing.get("constraints") or [])]
+    added_constraints = [c for c in (facts.get("constraints") or []) if c not in known_constraints]
+    if added_constraints:
+        existing["constraints"] = (known_constraints + added_constraints)[:schema.MAX_CONSTRAINTS]
 
     added = 0
     by_title = {(t.get("title") or "").strip(): t for t in existing.get("tasks", [])}
@@ -2654,6 +2685,17 @@ def send_briefing_plan(doc: dict, now: int, daily_hours: float | None = None,
     }
 
 
+def _constraint_line(deadline: dict) -> str | None:
+    """하루 제출 횟수 제한·배분 규칙 한 줄 — 없으면 None(기존 마감 문구 그대로)."""
+    constraints = [str(c) for c in (deadline.get("constraints") or [])]
+    bits = []
+    # 제약 문장이 이미 '2회 제한'을 말하면 숫자를 또 붙이지 않는다(같은 말 반복 금지).
+    if deadline.get("daily_limit") and not any("회 제한" in c for c in constraints):
+        bits.append(f"하루 {int(deadline['daily_limit'])}회 제한")
+    bits += constraints
+    return ("   · 제약: " + " · ".join(bits)) if bits else None
+
+
 def _item_line(doc: dict, deadline: dict, now: int, idx: int, model: TimeModel) -> list[str]:
     score = model.score(deadline)
     done = len([t for t in deadline.get("tasks", []) if t.get("status") == "done"])
@@ -2667,6 +2709,9 @@ def _item_line(doc: dict, deadline: dict, now: int, idx: int, model: TimeModel) 
         f"   · 우선순위 {score['total']} (임박 {score['urge']} · 손실 {score['loss']} · "
         f"준비 {score['prep']} · 복구 {score['rec']})",
     ]
+    constraint = _constraint_line(deadline)
+    if constraint:
+        lines.append(constraint)
     if deadline.get("needs_confirm") and not deadline.get("conflict"):
         lines.append("   → 확인 필요: 마감일이 확정되지 않았습니다. 알려 주세요.")
     elif deadline.get("conflict"):
@@ -2700,6 +2745,9 @@ def compose_briefing(doc: dict, plan: dict, now: int, mode: str = "demo",
                          f"({T.dday_label(d.get('due_ms'), now)}) · 사유: {why}")
             lines.append(f"   · 남은 사용자 작업 {r1(need_hours(d))}h · "
                          f"우선순위 {model.score(d)['total']}점")
+            constraint = _constraint_line(d)
+            if constraint:
+                lines.append(constraint)
         lines.append("")
 
     general = plan["take_general"]
@@ -2961,6 +3009,9 @@ def compute_risk_and_schedule(doc: dict, now: int, daily_hours: float | None = N
             "needs_confirm": bool(d.get("needs_confirm")),
             "conflict": len(d.get("conflict") or []),
             "questions": d.get("questions") or [],
+            "due_text": d.get("due_text") or "",
+            "daily_limit": d.get("daily_limit"),
+            "constraints": list(d.get("constraints") or []),
             "plan_version": int(d.get("plan_version") or 0),
             "draft_version": int(d.get("draft_version") or 0),
             "scored": score["scored"],

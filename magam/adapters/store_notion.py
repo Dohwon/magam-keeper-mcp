@@ -328,6 +328,8 @@ class NotionStore(Store):
                 "due_text": extra.get("due_text", ""),
                 "conflict": extra.get("conflict", []),
                 "questions": extra.get("questions", []),
+                "daily_limit": extra.get("daily_limit"),
+                "constraints": extra.get("constraints", []),
                 "applied": extra.get("applied", {}),
                 "user_edited": bool(extra.get("user_edited")),
                 "on_time": extra.get("on_time"),

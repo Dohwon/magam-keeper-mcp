@@ -434,6 +434,8 @@ class AgentRunner:
                     "status": (out.get("deadline") or {}).get("status"),
                     "needs_confirm": (out.get("deadline") or {}).get("needs_confirm"),
                     "task_count": (out.get("deadline") or {}).get("task_count"),
+                    "daily_limit": (out.get("deadline") or {}).get("daily_limit"),
+                    "constraints": list((out.get("deadline") or {}).get("constraints") or []),
                     "questions": plan.get("questions") or [],
                     "search_keywords": [mask_label(k) for k in (plan.get("search_keywords") or [])],
                     "via": sorted({via_ex, via_pl}),
@@ -591,7 +593,9 @@ def _schedule_summary(schedule: dict) -> dict:
                       "need_hours": row.get("need_hours"),
                       "deficit": row.get("deficit_after"),
                       "needs_user": row.get("needs_user"),
-                      "needs_confirm": row.get("needs_confirm")})
+                      "needs_confirm": row.get("needs_confirm"),
+                      "daily_limit": row.get("daily_limit"),
+                      "constraints": list(row.get("constraints") or [])})
     totals = schedule.get("totals") or {}
     return {"items": items, "count": len(schedule.get("items") or []),
             "totals": {"need_hours": totals.get("need_hours"),

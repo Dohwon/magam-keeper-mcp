@@ -58,6 +58,10 @@ MAX_SENDS_PER_DAY = 3           # 일반 브리핑 한도
 MAX_ITEMS = 40                  # collect_sources 상한
 MAX_TASKS_PER_DEADLINE = 20
 MAX_ARTIFACTS_PER_RUN = 5
+DAILY_LIMIT_MIN = 1             # 하루 제출·신청 횟수 제한의 허용 범위
+DAILY_LIMIT_MAX = 10
+MAX_CONSTRAINTS = 3             # 마감에 붙는 문장형 제약(하루 2회 배분 규칙 등) 상한
+MAX_CONSTRAINT_CHARS = 160
 MAX_BODY_EXCERPT = 1500
 
 # --------------------------------------------------------------------------- 기본 소요시간(§12.1)
@@ -226,8 +230,15 @@ def make_deadline(deadline_id: str, key: str, name: str, due_ms: int | None, *,
                   notice_id: str = "", receipt_id: str = "", category: str = "기타",
                   loss: str = "mid", recoverable: str = "unknown", trust: str = "unverified",
                   due_mode: str = "unknown", due_text: str = "", needs_confirm: bool = True,
-                  tasks: list[dict] | None = None) -> dict:
-    """마감 1건. `notice_id`(공고 번호)와 `receipt_id`(접수 번호)는 **별도 필드**다(접수 검증에 쓴다)."""
+                  tasks: list[dict] | None = None,
+                  daily_limit: int | None = None,
+                  constraints: list[str] | None = None) -> dict:
+    """마감 1건. `notice_id`(공고 번호)와 `receipt_id`(접수 번호)는 **별도 필드**다(접수 검증에 쓴다).
+
+    `daily_limit`은 하루 제출·신청 횟수 제한(예: AI 경진대회 1일 2회), `constraints`는
+    그 제한의 시간 배분 규칙 같은 문장형 제약이다(최대 MAX_CONSTRAINTS개). 둘 다 19속성 밖의
+    판단 재료지만, 마감 자체에 붙여 두어 가용시간 계산·계획·브리핑이 함께 읽는다.
+    """
     return {
         "deadline_id": deadline_id,
         "merge_key": key,
@@ -254,6 +265,10 @@ def make_deadline(deadline_id: str, key: str, name: str, due_ms: int | None, *,
         "on_time": None,
         "conflict": [],
         "questions": [],
+        # 하루 횟수 제한과 그 배분 규칙 — 없으면 None/빈 배열(기존 마감과 동일).
+        "daily_limit": int(daily_limit) if daily_limit else None,
+        "constraints": ([str(c).strip() for c in (constraints or []) if str(c).strip()]
+                        [:MAX_CONSTRAINTS]),
         "tasks": tasks or [],
         "user_edited": False,
         "applied": {},

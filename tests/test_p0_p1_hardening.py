@@ -1162,7 +1162,9 @@ class TestHttpGates(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(body["error"]["code"], "E_APPROVAL_REQUIRED")
 
-        approval = core.issue_approval(self.store.load(), did, SECRET, now=NOW)
+        # 승인 토큰 만료는 **서버 실제 시각**(security_now)으로 판정된다 — 고정 NOW로 발급하면
+        # 그 날 5분 안에만 통과하는 시한부 테스트가 된다. 발급도 서버 현재 시각으로 맞춘다.
+        approval = core.issue_approval(self.store.load(), did, SECRET, now=T.now_ms())
         status, body = self._post("/tools/execute_delegated_task",
                                   {"now": T.to_iso(NOW), "deadline_id": did, "action": "approve",
                                    "approval": approval})

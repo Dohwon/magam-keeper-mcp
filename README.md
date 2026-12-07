@@ -35,10 +35,12 @@
 - **접수 판정** — 근거가 **어긋나면**(다른 공고ID·회차) `E_CONFLICT`로 완료 처리 불가.
   근거가 **없으면**(영수증에 공고ID·회차 없음) 승인함에서 `"사용자 확인 완료(근거 없음)"`(USER_CONFIRMED)로 처리할 수 있고,
   병목·브리핑에서 빠지며 `"증거 기반 접수 N건 / 사용자 확인 M건"`으로 나눠 집계한다.
-- **추가 계약 테스트 52개**(`tests/test_v05_demo_approval.py`) — 합계 **341 tests OK**.
+- **추가 계약 테스트 52개**(`tests/test_v05_demo_approval.py`) — 당시 합계 **341 tests OK**.
   거절 7종(승인 없는 호출·다른 세션·내용 변경·만료·재사용·다른 행위 종류 재사용·같은 URL 다른 브라우저·MCP 자격 증명만),
   정상 경로(시작 페이지 승인함·승인 페이지 POST, GET 불변, 쿠키 없는 화면에 버튼/본문/토큰 없음),
   연결 코드 오류 문구, 도구 응답에 승인 토큰·세션 쿠키·CSRF 없음, 세대·격리·버전 분리를 고정했다.
+  12/07에는 **하루 제출 2회 제한 시나리오**(1차 11:30 · 2차 21:00)를 데모 시드에 더하고
+  `daily_limit`·`constraints` 계약 테스트 13개(`tests/test_v05_daily_limit_demo.py`)를 붙였다 — 합계 **354 tests OK**.
 
 ### 데모 서버 실행
 
@@ -53,6 +55,25 @@ MAGAM_DEMO_COOKIE_SECURE=0 \
   `X-Forwarded-Proto: https` 또는 기본값으로 `Secure` 쿠키가 붙는다.
 - `MAGAM_PUBLIC_BASE_URL`을 주면 채팅에 돌려주는 승인 링크가 절대 주소가 된다(없으면 요청 Host로 만든다).
 - 데모 기준 시각은 기본 2026-12-09 09:00 KST(합성 데이터). `MAGAM_DEMO_BASE_NOW`로 바꿀 수 있다.
+
+#### 데모 시드 시나리오 (합성 데이터)
+
+| 마감 | 시각 | 남은 부담 | 읽는 것 |
+|---|---|---|---|
+| 코드나무 콘텐츠 공모전 기획안 제출 (2026-3기) | 12/09 10:00 | 1.5h (가용 1h → **0.5h 부족**) | 위험 계산·초안·승인·접수 확인 |
+| 한빛물공단 AI 챌린지 **1차 제출** (2026 예선) | 12/09 11:30 | 0.5h | **하루 2회 제한 중 1차** — 점검 후 제출 |
+| 오픈테크 서류전형 지원 (2026-하반기) | 12/09 12:00 | 1.0h | 회신 메일 초안 |
+| 한빛물공단 AI 챌린지 **2차 제출** (2026 예선) | 12/09 21:00 | 2.0h | **2차가 마지막 제출** — 1차 결과를 반영해 다시 제출 |
+
+- **하루 제출 2회 제한 시나리오** — 같은 공지에서 나온 두 제출 창을 **별도 마감**으로 둔다.
+  그래서 가용시간·누적 표가 11:30과 21:00을 따로 계산하고, `daily_limit`(하루 2회)과
+  `constraints`(1차 11:30 · 2차 21:00 · 3회째 불가)가 일정 응답·에이전트 요약·브리핑 문구에 함께 나온다.
+  제출 작업은 위임 불가(사람만)이고, 1차 결과를 받아야 2차 개선안을 만들 수 있어 시간을 나눠 배분해야 한다.
+  합계 부담(약 5h)은 하루 가용(13h) 안이라 기존 시연 줄기(10:00 **0.5h 부족 → 승인 후 0h**)는 그대로다.
+- 이 공지는 시드에서 이미 두 창으로 분석된 것으로 두어(`analysis_status=analyzed`, 재수집 제외),
+  규칙 폴백이 같은 공지를 '제출 안내'라는 다른 마감으로 중복 생성하지 않게 한다.
+- `daily_limit`·`constraints`는 19속성 밖의 판단 재료다(손실·복구·분류와 같은 자리).
+  `upsert_deadline`에서 `facts.daily_limit`(1~10 정수)·`facts.constraints`(문장 3개·160자)를 검증해 저장한다.
 
 이전 판(**v0.4.2, 사전 개발 종료판**)은 ChatGPT 4차 검증이 요청한 **최종 4가지 수정**을 반영했다.
 - **A. 테스트 환경 독립성** — 실계정·실저장 모드의 필수 보안 설정(`MAGAM_MCP_TOKEN`·`MAGAM_APPROVAL_SECRET`)을
@@ -115,6 +136,7 @@ magam_mcp/
 ├── tests/test_v041_contracts.py  v0.4.1 실계정 공개 전 계약 회귀 (20)
 ├── tests/test_v042_contracts.py  v0.4.2 최종 4대 수정 회귀 — 환경 독립성·단일 시간 모델·순절감·접수 동일 건 (19)
 ├── tests/test_v05_demo_approval.py v0.5 데모 테넌트·연결 코드·웹 승인·세대·버전 분리·접수 판정 계약 (52)
+├── tests/test_v05_daily_limit_demo.py 하루 제출 2회 제한 시나리오(1차 11:30·2차 21:00) 계약 (13)
 ├── scripts/smoke_http.sh        서버 기동 → /health·/mcp·도구 응답 확인
 ├── scripts/smoke_e2e_http.py    HTTP 경유 P0 루프 1바퀴(수집→저장→판단→초안→승인→접수확인)
 ├── scripts/user_approval.py     사용자 승인 UI용 토큰 발급(로컬 전용, MCP 도구 아님)
@@ -129,7 +151,7 @@ magam_mcp/
 
 ```bash
 cd work/monetize/contests/magam_mcp
-python3 -m unittest discover -s tests      # 341 tests OK
+python3 -m unittest discover -s tests      # 354 tests OK
 bash scripts/smoke_http.sh                 # 마지막 줄 SMOKE OK
 python3 scripts/smoke_e2e_http.py          # 마지막 줄 E2E OK (HTTP 경유 P0 루프 1바퀴)
 python3 scripts/live_calendar_probe.py     # 마지막 줄 LIVE CALENDAR PROBE OK(실계정, --readonly)

@@ -45,6 +45,8 @@ DEFAULT_TTL_MINUTES = 30
 DEFAULT_DAILY_HOURS = 13.0          # 09:00~22:00 작업창과 같게 두어 '가용 시간 = 실제 시간'이 된다.
 DEMO_DAY = (2026, 12, 9)            # 합성 데이터 기준일(수)
 DEMO_START_HOUR = 9
+# 시드에서 이미 분석을 마친 원문 — 재수집 대상에서 빼서 같은 공지가 중복 마감으로 생기지 않게 한다.
+SEED_ANALYZED_SOURCES = ("mail:demo-c-notice",)
 
 
 # =========================================================================== 테넌트
@@ -68,6 +70,9 @@ class Tenant:
         self.approvals: dict[str, dict] = {}
         self.admin_csrf = secrets.token_urlsafe(18)
         self.source_items: list[dict] = []
+        # 에이전트 한 바퀴가 **다시 추출할** 원문 — 시드가 이미 두 창(1차·2차)으로 나눠 분석한
+        # 공지는 빼 둔다(규칙 폴백이 같은 공지를 다른 마감으로 하나 더 만들지 않게).
+        self.replay_items: list[dict] = []
         self.sources = DemoSources(self)
 
     # ---------------------------------------------------------------- 시각·설정
@@ -108,9 +113,14 @@ class Tenant:
 
     # ---------------------------------------------------------------- 시드
     def seed(self) -> None:
-        """기준 09:00 합성 데이터 — A(10:00 마감, 1.5h) · B(12:00 마감, 1h).
+        """기준 09:00 합성 데이터 — A(10:00 마감, 1.5h) · B(12:00 마감, 1h) · C(하루 2회 제한, 11:30/21:00).
 
         전체로는 필요 2.5h 대 가용 3h(0.5h 여유)이지만, A까지는 가용 1h 대 1.5h로 **0.5h 부족**하다.
+        C는 **하루 제출 2회 제한**이 걸린 AI 경진대회다. 같은 날 두 번(11:30 1차 · 21:00 2차)만 낼 수 있어
+        오전에 1차를 내고 결과를 확인한 뒤 밤에 2차를 다듬어 내는 식으로 시간을 나눠야 한다.
+        두 제출 창을 **별도 마감(1차·2차)** 으로 두어, 가용시간·누적 표가 11:30과 21:00을 따로 계산하고
+        `daily_limit`·`constraints`가 계획·브리핑에 함께 표시된다. 합계 부담(약 5.0h)은 하루 가용(13h) 안이라
+        A의 0.5h 부족이라는 기존 시연 줄기는 바뀌지 않는다.
         """
         now = self.now_ms()
         d0 = T.start_of_day(now)
@@ -147,6 +157,18 @@ class Tenant:
                 "quote": f"오픈테크 서류전형 지원 마감은 {T.fmt_date_ko(at(12))} 12:00입니다.",
             },
             {
+                "source_id": "mail:demo-c-notice", "kind": "mail", "trust_level": "official",
+                "received_at": T.to_iso(at(8, 30)), "from_label": "submit@hanbitwater.example",
+                "subject": "[한빛물공단] AI 챌린지 예선 제출 안내 — 일일 2회 제한",
+                "body": ("한빛물공단 AI 챌린지 예선은 하루 제출 2회로 제한됩니다. "
+                         f"오늘 1차 제출은 {T.fmt_date_ko(at(11, 30))} 11:30까지, "
+                         "2차(마지막) 제출은 같은 날 21:00까지입니다. "
+                         "1차 제출 결과를 확인한 뒤 2차에 반영해 주세요. 공고번호: HB-2026-AI"),
+                "quote": (f"한빛물공단 AI 챌린지 예선은 하루 제출 2회로 제한됩니다. "
+                          f"오늘 1차 제출은 {T.fmt_date_ko(at(11, 30))} 11:30까지, "
+                          "2차(마지막) 제출은 같은 날 21:00까지입니다."),
+            },
+            {
                 "source_id": "mail:demo-a-receipt", "kind": "mail", "trust_level": "official",
                 "received_at": T.to_iso(at(9, 5)), "from_label": "notice@codesamo.example",
                 "subject": "[코드나무] 2026-3기 콘텐츠 공모전 기획안 접수 확인",
@@ -171,6 +193,13 @@ class Tenant:
         ]
         collected = collect_mod.collect_sources(
             doc, now, raw_items=self.source_items, max_items=schema.MAX_ITEMS)
+        # 하루 2회 제한 공지는 시드에서 이미 두 제출 창으로 분석됐다 — 수집 기록은 남기되
+        # 분석 완료로 두어, 다음 에이전트 실행이 같은 공지를 새 마감으로 중복 생성하지 않게 한다.
+        self.replay_items = [i for i in self.source_items if i["source_id"] not in SEED_ANALYZED_SOURCES]
+        for record in doc.get("sources", []):
+            if record.get("source_id") in SEED_ANALYZED_SOURCES:
+                record["analysis_status"] = collect_mod.ANALYSIS_ANALYZED
+                record["analyzed_at"] = T.to_iso(now)
         exs = [
             {
                 "source_id": "mail:demo-a-notice",
@@ -200,6 +229,46 @@ class Tenant:
                 "evidence_quote": f"오픈테크 서류전형 지원 마감은 {T.fmt_date_ko(at(12))} 12:00입니다.",
                 "confidence": 0.95,
             },
+            {
+                # 하루 2회 제한 시나리오 — 같은 공지에서 나온 두 제출 창(1차 11:30 · 2차 21:00).
+                "source_id": "mail:demo-c-notice", "plan_key": "mail:demo-c-notice#t1",
+                "facts": {
+                    "institution": "한빛물공단", "action": "AI 챌린지 1차 제출",
+                    "round": "2026 예선", "target": "모델 결과물", "notice_id": "HB-2026-AI",
+                    "category": "공모전",
+                    "due": {"mode": "absolute", "due_local": T.to_local_min(at(11, 30)),
+                            "relative_text": f"{T.fmt_date_ko(at(11, 30))} 11:30"},
+                    "loss": {"level": "high", "basis": "1차 제출을 놓치면 오늘 2회 중 1회를 버립니다."},
+                    "recoverable": "no",
+                    "daily_limit": 2,
+                    "constraints": [
+                        "하루 2회 제한 중 1차 — 11:30까지 제출, 2차는 21:00",
+                        "1차 결과(점수·오류)를 확인해 2차에 반영해야 함"],
+                },
+                "evidence_quote": (f"한빛물공단 AI 챌린지 예선은 하루 제출 2회로 제한됩니다. "
+                                   f"오늘 1차 제출은 {T.fmt_date_ko(at(11, 30))} 11:30까지, "
+                                   "2차(마지막) 제출은 같은 날 21:00까지입니다."),
+                "confidence": 0.95,
+            },
+            {
+                "source_id": "mail:demo-c-notice", "plan_key": "mail:demo-c-notice#t2",
+                "facts": {
+                    "institution": "한빛물공단", "action": "AI 챌린지 2차 제출",
+                    "round": "2026 예선", "target": "모델 결과물", "notice_id": "HB-2026-AI",
+                    "category": "공모전",
+                    "due": {"mode": "absolute", "due_local": T.to_local_min(at(21, 0)),
+                            "relative_text": f"{T.fmt_date_ko(at(21, 0))} 21:00"},
+                    "loss": {"level": "high", "basis": "2차가 오늘 마지막 제출입니다."},
+                    "recoverable": "no",
+                    "daily_limit": 2,
+                    "constraints": [
+                        "하루 2회 제한 중 2차(마지막) — 3회째 제출 불가",
+                        "1차 제출 결과를 반영해 21:00까지 다시 제출"],
+                },
+                "evidence_quote": ("2차(마지막) 제출은 같은 날 21:00까지입니다. "
+                                   "1차 제출 결과를 확인한 뒤 2차에 반영해 주세요."),
+                "confidence": 0.95,
+            },
         ]
         plans = {
             "mail:demo-a-notice": {"source_id": "mail:demo-a-notice", "tasks": [
@@ -213,15 +282,35 @@ class Tenant:
                 {"title": "회신 메일 초안 작성", "hours": 1.0, "artifact_kind": "mail",
                  "delegable": True, "auto_run": True, "origin": "agent_inferred"},
             ]},
+            # 1차(11:30) — 1차는 점검·제출만(사람 손)이라 위임 없이 0.5h로 잡아 오전 창에 넣는다.
+            "mail:demo-c-notice#t1": {"source_id": "mail:demo-c-notice", "tasks": [
+                {"title": "1차 제출 파일 점검", "hours": 0.3, "artifact_kind": "checklist",
+                 "delegable": True, "auto_run": True, "origin": "agent_inferred",
+                 "review_minutes": 5},
+                {"title": "1차 제출", "hours": 0.2, "artifact_kind": "generic",
+                 "delegable": False, "auto_run": False, "origin": "agent_inferred"},
+            ]},
+            # 2차(21:00) — 1차 결과를 받아 개선안을 만든 뒤 마지막 제출을 한다.
+            "mail:demo-c-notice#t2": {"source_id": "mail:demo-c-notice", "tasks": [
+                {"title": "1차 결과 분석·개선안 정리", "hours": 1.5, "artifact_kind": "review",
+                 "delegable": True, "auto_run": True, "origin": "agent_inferred",
+                 "review_minutes": 10},
+                {"title": "2차 제출 파일 점검", "hours": 0.3, "artifact_kind": "checklist",
+                 "delegable": True, "auto_run": True, "origin": "agent_inferred",
+                 "review_minutes": 5},
+                {"title": "2차 제출", "hours": 0.2, "artifact_kind": "generic",
+                 "delegable": False, "auto_run": False, "origin": "agent_inferred"},
+            ]},
         }
         for ex in exs:
             sid = ex["source_id"]
             record = next((s for s in doc.get("sources", []) if s.get("source_id") == sid), {})
+            # 한 원문에서 두 제출 창(1차·2차)을 만들 수 있으므로 계획 키를 따로 받는다.
             core.upsert_deadline(doc, ex,
                                  {"source_id": sid, "kind": "mail",
                                   "received_at": record.get("received_at"),
                                   "trust_level": record.get("trust_level") or "official"},
-                                 now, plan=plans.get(sid))
+                                 now, plan=plans.get(ex.get("plan_key") or sid))
         for deadline in doc.get("deadlines", []):
             if deadline.get("status") == "DISCOVERED":
                 deadline["status"] = "PLANNED"
@@ -250,7 +339,7 @@ class DemoSources:
 
     def collect(self, now=None, mail_days: int = 14, calendar_days: int = 30,
                 max_items: int = schema.MAX_ITEMS) -> dict:
-        items = list(self.tenant.source_items)[:max_items]
+        items = list(self.tenant.replay_items)[:max_items]
         return {"items": items, "failures": [], "mode": "fixture",
                 "counts": {"mail": len(items), "calendar": 0, "web": 0},
                 "windows": {"mail_days": mail_days, "calendar_days": calendar_days}}

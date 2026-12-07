@@ -193,7 +193,8 @@ class TestLinkCode(DemoCase):
         self.assertEqual(linked["action"], "linked")
         later = self.tool("compute_risk_and_schedule", {})      # 코드 없이도 같은 대화
         self.assertTrue(later["ok"], later)
-        self.assertEqual(len(later["items"]), 2)
+        # 코드나무·오픈테크 + 하루 2회 제한 시나리오(1차 11:30 · 2차 21:00)
+        self.assertEqual(len(later["items"]), 4)
 
     def test_other_tenant_code_in_bound_conversation_is_rejected(self):
         first = self.mgr.create()
@@ -543,7 +544,7 @@ class TestGenerationAndIsolation(DemoCase):
         self.mgr.reset(one)
         self.assertEqual(two.generation, 1)
         sched = self.schedule(conversation="c-one")
-        self.assertEqual(len(sched["items"]), 2)        # 초기화한 테넌트만 새 시드로 돌아간다
+        self.assertEqual(len(sched["items"]), 4)        # 초기화한 테넌트만 새 시드로 돌아간다
         other = self.mgr.create()
         self.assertEqual(other.generation, 1)
 
@@ -828,7 +829,7 @@ class TestMcpAndAgent(DemoCase):
                                   headers={"Mcp-Session-Id": session})
         schedule = body["result"]["structuredContent"]
         self.assertTrue(schedule["ok"], schedule)
-        self.assertEqual(len(schedule["items"]), 2)
+        self.assertEqual(len(schedule["items"]), 4)
 
     def test_mcp_tools_call_without_code_is_fixed_error(self):
         opener, _ = self.opener()
